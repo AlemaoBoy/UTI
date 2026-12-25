@@ -210,6 +210,24 @@ pub struct Data {
     /// Whether the last list update succeeded (`None` before any update).
     pub adblock_update_ok: Option<bool>,
     pub adblock_last_error: Option<String>,
+    /// Dias de retenção do histórico (0 = nunca apaga).
+    pub retention_history_days: u32,
+    /// Dias de retenção de capturas (0 = nunca apaga).
+    pub retention_captures_days: u32,
+    /// Dias de retenção de relatórios `Normal` (0 = nunca apaga).
+    pub retention_reports_days: u32,
+    /// Total de achados no vault.
+    pub findings_total: usize,
+    /// Achados com severidade `CRITICO`.
+    pub findings_critico: usize,
+    /// Se já existe backup criptografado em `backups/oni-backup.oni`.
+    pub backup_exists: bool,
+    /// Tamanho do backup em bytes (0 quando ausente).
+    pub backup_size_bytes: u64,
+    /// Mensagem da última ação de dados (retenção/exportação/backup/wipe).
+    pub data_status: Option<String>,
+    /// Se a última ação de dados teve sucesso (`None` antes de qualquer ação).
+    pub data_ok: Option<bool>,
 }
 
 impl Default for Data {
@@ -235,6 +253,15 @@ impl Default for Data {
             adblock_update_status: None,
             adblock_update_ok: None,
             adblock_last_error: None,
+            retention_history_days: 90,
+            retention_captures_days: 30,
+            retention_reports_days: 180,
+            findings_total: 0,
+            findings_critico: 0,
+            backup_exists: false,
+            backup_size_bytes: 0,
+            data_status: None,
+            data_ok: None,
         }
     }
 }

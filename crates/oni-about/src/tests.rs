@@ -1343,6 +1343,67 @@ fn settings_page_has_real_privacy_toggles() {
 }
 
 #[test]
+fn settings_page_has_data_management_controls() {
+    let mut data = Data::default();
+    assert_eq!(
+        (
+            data.retention_history_days,
+            data.retention_captures_days,
+            data.retention_reports_days
+        ),
+        (90, 30, 180)
+    );
+    data.findings_total = 4;
+    data.findings_critico = 2;
+    data.backup_exists = true;
+    data.backup_size_bytes = 4096;
+    data.data_status = Some("Backup criado: backups/oni-backup.oni".to_string());
+    data.data_ok = Some(true);
+    let html = render(Page::Settings, &data);
+    for needle in [
+        "id=\"retention-form\"",
+        "id=\"retention-history\"",
+        "value=\"90\"",
+        "id=\"retention-captures\"",
+        "value=\"30\"",
+        "id=\"retention-reports\"",
+        "value=\"180\"",
+        "max=\"36500\"",
+        "data-data-action=\"exportReports\"",
+        "id=\"backup-form\"",
+        "id=\"backup-password\"",
+        "id=\"restore-backup\"",
+        "id=\"wipe-data\"",
+        "id=\"data-status\"",
+        "Achados no vault: <strong>4</strong>",
+        ">2</strong> CRITICO",
+        "criado (4096 bytes em backups/oni-backup.oni)",
+        "Backup criado: backups/oni-backup.oni",
+        "Confirmar wipe?",
+        "\"setRetention\"",
+        "\"createBackup\"",
+        "\"restoreBackup\"",
+        "\"wipeData\"",
+        "confirm: true",
+        "não são apagados por retenção automática",
+        "apenas por ação manual com confirmação",
+    ] {
+        assert!(html.contains(needle), "missing {needle}");
+    }
+    let empty = render(Page::Settings, &Data::default());
+    assert!(empty.contains("nenhum backup criado ainda"));
+    assert!(!empty.contains("id=\"data-status\""));
+
+    let mut evil = Data::default();
+    evil.data_status = Some("falha <script>alert(1)</script>".to_string());
+    evil.data_ok = Some(false);
+    let escaped = render(Page::Settings, &evil);
+    assert!(!escaped.contains("<script>alert(1)</script>"));
+    assert!(escaped.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(escaped.contains("style=\"color:#f87171\""));
+}
+
+#[test]
 fn history_page_has_client_side_filter() {
     let mut data = Data::default();
     data.history = vec![

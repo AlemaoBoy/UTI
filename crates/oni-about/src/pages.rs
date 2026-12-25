@@ -614,6 +614,88 @@ const SCRIPT: &str = r#"
     })(privacyBoxes[p]);
   }
 
+  var retentionForm = document.getElementById("retention-form");
+  if (retentionForm) {
+    retentionForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var readDays = function (id, fallback) {
+        var el = document.getElementById(id);
+        var raw = el && el.value ? el.value.trim() : "";
+        var n = raw === "" ? NaN : Number(raw);
+        if (!isFinite(n) || n < 0) return fallback;
+        return Math.floor(Math.min(n, 36500));
+      };
+      send({
+        type: "internal",
+        action: "setRetention",
+        historyDays: readDays("retention-history", 90),
+        capturesDays: readDays("retention-captures", 30),
+        reportsDays: readDays("retention-reports", 180)
+      });
+    });
+  }
+
+  document.addEventListener("click", function (e) {
+    var target = e.target;
+    var btn = target && target.closest ? target.closest("[data-data-action]") : null;
+    if (!btn) return;
+    var action = btn.getAttribute("data-data-action") || "";
+    if (action === "exportReports") send({type: "internal", action: "exportReports"});
+  });
+
+  var backupForm = document.getElementById("backup-form");
+  if (backupForm) {
+    backupForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var pw = document.getElementById("backup-password");
+      var value = pw ? pw.value : "";
+      if (!value || value.length < 8 || value.length > 128) {
+        if (pw) pw.focus();
+        return;
+      }
+      send({type: "internal", action: "createBackup", password: value});
+    });
+  }
+
+  var restoreBtn = document.getElementById("restore-backup");
+  if (restoreBtn) {
+    restoreBtn.addEventListener("click", function () {
+      var pw = document.getElementById("backup-password");
+      var value = pw ? pw.value : "";
+      if (!value || value.length < 8 || value.length > 128) {
+        if (pw) pw.focus();
+        return;
+      }
+      send({type: "internal", action: "restoreBackup", password: value});
+    });
+  }
+
+  var wipeBtn = document.getElementById("wipe-data");
+  if (wipeBtn) {
+    var wipeArmed = false;
+    var wipeTimer = null;
+    var wipeLabel = wipeBtn.getAttribute("data-label") || "Apagar dados";
+    var wipeReset = function () {
+      wipeArmed = false;
+      wipeTimer = null;
+      wipeBtn.textContent = wipeLabel;
+      wipeBtn.classList.remove("is-danger");
+      wipeBtn.setAttribute("aria-pressed", "false");
+    };
+    wipeBtn.addEventListener("click", function () {
+      if (!wipeArmed) {
+        wipeArmed = true;
+        wipeBtn.textContent = "Confirmar wipe?";
+        wipeBtn.classList.add("is-danger");
+        wipeBtn.setAttribute("aria-pressed", "true");
+        wipeTimer = window.setTimeout(wipeReset, 4000);
+        return;
+      }
+      if (wipeTimer) window.clearTimeout(wipeTimer);
+      send({type: "internal", action: "wipeData", confirm: true});
+    });
+  }
+
   var times = document.querySelectorAll("time[data-ms]");
   for (var j = 0; j < times.length; j++) {
     var el = times[j];
@@ -1593,6 +1675,68 @@ fn render_settings(data: &Data) -> String {
         Some("aplica ao reiniciar"),
     ));
     out.push_str("</ul>\n</div>\n");
+
+    out.push_str("<div class=\"card\">\n<h2>Dados locais</h2>\n");
+    out.push_str(&format!(
+        "<p class=\"small muted\" id=\"data-summary\">Achados no vault: <strong>{}</strong> · <strong style=\"color:#f87171\">{}</strong> CRITICO</p>\n",
+        data.findings_total, data.findings_critico
+    ));
+    if let Some(status) = &data.data_status {
+        let color = match data.data_ok {
+            Some(true) => "#5eead4",
+            _ => "#f87171",
+        };
+        out.push_str(&format!(
+            "<p class=\"small\" id=\"data-status\" role=\"status\" style=\"color:{}\">{}</p>\n",
+            color,
+            escape(status)
+        ));
+    }
+    out.push_str("<h3>Retenção</h3>\n");
+    out.push_str("<form id=\"retention-form\" class=\"perm-form\" style=\"margin-top:10px\">\n");
+    out.push_str(&format!(
+        "<label class=\"small muted\" for=\"retention-history\">Histórico (dias)</label>\n<input id=\"retention-history\" type=\"number\" min=\"0\" max=\"36500\" step=\"1\" inputmode=\"numeric\" aria-label=\"Dias de retenção do histórico\" value=\"{}\">\n",
+        data.retention_history_days
+    ));
+    out.push_str(&format!(
+        "<label class=\"small muted\" for=\"retention-captures\">Capturas (dias)</label>\n<input id=\"retention-captures\" type=\"number\" min=\"0\" max=\"36500\" step=\"1\" inputmode=\"numeric\" aria-label=\"Dias de retenção de capturas\" value=\"{}\">\n",
+        data.retention_captures_days
+    ));
+    out.push_str(&format!(
+        "<label class=\"small muted\" for=\"retention-reports\">Relatórios Normal (dias)</label>\n<input id=\"retention-reports\" type=\"number\" min=\"0\" max=\"36500\" step=\"1\" inputmode=\"numeric\" aria-label=\"Dias de retenção de relatórios Normal\" value=\"{}\">\n",
+        data.retention_reports_days
+    ));
+    out.push_str("<button type=\"submit\" class=\"btn\">Salvar retenção</button>\n</form>\n");
+    out.push_str("<p class=\"small muted\">0 = nunca apaga. Achados CRITICO não são apagados por retenção automática; apenas por ação manual com confirmação.</p>\n");
+
+    out.push_str("<h3>Exportação de relatórios</h3>\n");
+    out.push_str("<div class=\"row\" style=\"margin-top:10px\">\n");
+    out.push_str("<button type=\"button\" class=\"btn\" data-data-action=\"exportReports\">Exportar relatórios (JSON + HTML)</button>\n");
+    out.push_str("</div>\n<p class=\"small muted\">Grava cada relatório em <code>exports/</code> mantendo o rótulo e a severidade; CRITICO sai em destaque.</p>\n");
+
+    out.push_str("<h3 style=\"margin-top:18px\">Backup criptografado</h3>\n");
+    let backup_line = if data.backup_exists {
+        format!(
+            "criado ({} bytes em backups/oni-backup.oni)",
+            data.backup_size_bytes
+        )
+    } else {
+        "nenhum backup criado ainda".to_string()
+    };
+    out.push_str(&format!(
+        "<p class=\"small muted\">Estado do backup: {}. Restaurável em outra instalação com a senha correta.</p>\n",
+        escape(&backup_line)
+    ));
+    out.push_str("<form id=\"backup-form\" class=\"perm-form\" style=\"margin-top:10px\">\n");
+    out.push_str("<input id=\"backup-password\" type=\"password\" minlength=\"8\" maxlength=\"128\" autocomplete=\"new-password\" spellcheck=\"false\" placeholder=\"Senha do backup (8 a 128 caracteres)\" aria-label=\"Senha do backup\">\n");
+    out.push_str("<button type=\"submit\" class=\"btn\">Criar backup</button>\n");
+    out.push_str("<button type=\"button\" id=\"restore-backup\" class=\"btn btn-ghost\">Restaurar backup</button>\n");
+    out.push_str("</form>\n");
+
+    out.push_str("<h3 style=\"margin-top:18px\">Wipe</h3>\n");
+    out.push_str("<p class=\"small muted\">Remove configurações, histórico, permissões, vault e achados (inclusive CRITICO) desta instalação. O backup criptografado em <code>backups/</code> é preservado.</p>\n");
+    out.push_str("<button type=\"button\" id=\"wipe-data\" class=\"btn btn-danger\" data-label=\"Apagar dados do perfil e vault\" aria-pressed=\"false\">Apagar dados do perfil e vault</button>\n");
+    out.push_str("</div>\n");
 
     out.push_str("<p class=\"small muted\">Listas de bloqueio em ");
     out.push_str(&internal_link(Page::Adblock, "Adblock", ""));

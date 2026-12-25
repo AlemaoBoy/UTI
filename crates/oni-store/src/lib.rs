@@ -134,6 +134,56 @@ impl HistoryStore {
         Ok(matches)
     }
 
+    /// Removes entries visited before `cutoff_ms` (strictly older).
+    ///
+    /// Kept entries stay in file order (oldest -> newest). The rewrite is
+    /// atomic (`<path>.tmp` + rename) and only happens when something is
+    /// removed; the dedup state is reset from the rewritten file. Returns the
+    /// number of removed entries.
+    pub fn prune_older_than(&mut self, cutoff_ms: u64) -> Result<usize, StoreError> {
+        let entries = self.read_entries()?;
+        let total = entries.len();
+        let kept: Vec<HistoryEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.visited_at_ms >= cutoff_ms)
+            .collect();
+        let removed = total - kept.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        let mut data = Vec::new();
+        for entry in &kept {
+            let line = serde_json::to_string(entry)?;
+            data.extend_from_slice(line.as_bytes());
+            data.push(b'\n');
+        }
+
+        let mut tmp = self.path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let result = (|| -> Result<(), StoreError> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(&data)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return result.map(|()| 0);
+        }
+
+        self.last = kept.last().cloned();
+        Ok(removed)
+    }
+
     /// Truncate the history file to empty (keep the file existing if it existed).
     pub fn clear(&mut self) -> Result<(), StoreError> {
         match OpenOptions::new().write(true).truncate(true).open(&self.path) {

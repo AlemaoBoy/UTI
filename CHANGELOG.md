@@ -4,6 +4,70 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.9] — 2026-12-25 — Vault cifrado — retenção, exportação, backup e wipe
+
+### Adicionado
+- **Retenção configurável por tipo** (`oni-config` `DataSettings` +
+  `crates/oni-config/src/lib.rs`): `history_days` (padrão 90, `0` = nunca),
+  `captures_days` (30) e `reports_days` (180) com teto `MAX_RETENTION_DAYS`
+  (36500), `#[serde(default)]` para configurações antigas e validação em
+  `Settings::validate()`. `oni-store`: `HistoryStore::prune_older_than`
+  (remove apenas entradas estritamente anteriores ao corte, mantém ordem,
+  escrita atômica tmp+rename e atualiza `last`). `v2/src/data.rs`:
+  `apply_retention` poda histórico, capturas por mtime e relatórios/achados
+  `Normal` via `FindingsStore::apply_retention`; achados `CRITICO` nunca
+  são apagados por retenção automática; `0` desliga o tipo.
+- **Backup criptografado portátil** (`crates/oni-vault/src/backup.rs`):
+  `create_backup`/`open_backup` com envelope `oni-vault-backup` v1,
+  Argon2id direto (KEK derivada da senha do usuário, `KdfParams::default()`
+  19 MiB/t=2/p=1) + XChaCha20-Poly1305, header vinculado como AAD e senha
+  errada/adulteração reportando `WrongPassword`. `v2/src/data.rs`:
+  `create_backup_file` coleta config, histórico, cofre (segredos + itens) e
+  achados com relatórios/evidências (`oni-profile-backup` v1, tetos de
+  arquivos/bytes) em `backups/oni-backup.oni`; `restore_backup_bytes`/
+  `restore_backup_file` validam tudo antes de escrever, rejeitam ids de
+  achados já existentes e restauram em instalação nova usando o keystore do
+  SO local (`Keystore::load_or_create`) com a senha correta.
+- **Exportação de relatórios JSON e HTML** (`v2/src/data.rs`):
+  `export_report_json`/`export_report_html`/`export_all_reports` gravam
+  `<rótulo>.json` e `<rótulo>.html` em `exports/` na ordem do store
+  (`CRITICO` primeiro), mantendo `label` e `level` (`NORMAL`/`CRITICO`),
+  `critical`, nome de arquivo com o rótulo (ex.: `... CRITICO.html`) e, no
+  HTML, banner e caixa vermelhos para `CRITICO`; a reclassificação/remoção
+  segue registrada na trilha de auditoria do `FindingsStore`.
+- **Wipe manual confirmado** (`v2/src/data.rs`): `wipe_profile` exige
+  `confirm == true` (`ConfirmationRequired` sem confirmação), apaga com
+  `wipe_file` config/histórico/permissões e zera árvores `vault/`,
+  `profile/`, `captures/` e `exports/` (contando itens travados pelo
+  WebView2 em `locked`), preservando `backups/`.
+- **UI e IPC de dados locais** (`v2/src/ipc.rs`, `crates/oni-about`,
+  `v2/src/app.rs`): novas ações internas `setRetention`
+  (`historyDays`/`capturesDays`/`reportsDays` 0..=36500), `exportReports`,
+  `createBackup`/`restoreBackup` (senha 8..=128 caracteres sem controle) e
+  `wipeData` (só com `confirm:true`), todas validadas dentro do cap de IPC.
+  A página de configurações ganhou o card "Dados locais" (formulário de
+  retenção, botão de exportar, formulário de backup/reestaurar, contagem de
+  achados e `CRITICO`, estado do backup, botão de wipe em dois cliques com
+  confirmação e mensagem de status escapada), sem novas páginas
+  (`Page::NAV.len() == 10`) e mantendo CSP e toggles de privacidade
+  inalterados. Após restore/wipe o app recarrega configuração, histórico,
+  cofre de IA e reaplica flags/netd em runtime.
+- **`--smoke` estendido** (fases 86–91, offline): retenção via IPC sobre
+  fixtures próprios (Normal antigo some, recente fica, CRITICO antigo fica em
+  primeiro), exportação JSON+HTML com `label`/`level`/destaque CRITICO e
+  nome com rótulo, criação de backup, restauração em instalação nova e
+  rejeição de senha errada com `WrongPassword`, restore in-place via IPC e
+  wipe confirmado via IPC preservando o backup; PASS final inclui
+  `data/retention/export/backup-restore/wipe`.
+
+### Alterado
+- `v2/Cargo.toml` 2.9.0; dependência `thiserror` adicionada ao app.
+- `v2/src/main.rs`: módulo `data`.
+- `v2/src/ai.rs`: `vault_password` exposto em `pub(crate)` para restauração
+  do cofre na instalação de destino.
+- `crates/oni-vault/src/crypto.rs`: helpers de cifra expostos ao módulo
+  `backup` (mesmo contrato de `#![deny(unsafe_code)]`).
+
 ## [v2.8] — 2026-12-25 — IA nativa — contexto e ações
 
 ### Adicionado

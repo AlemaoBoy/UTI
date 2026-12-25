@@ -17,6 +17,8 @@ pub const AI_PROVIDERS: [&str; 3] = ["deepseek", "openai", "anthropic"];
 pub const MAX_AI_MODEL_CHARS: usize = 128;
 /// Tamanho máximo de uma URL base customizada de provedor.
 pub const MAX_AI_BASE_URL_CHARS: usize = 2048;
+/// Teto de dias de retenção por tipo de dado (100 anos; 0 = nunca apaga).
+pub const MAX_RETENTION_DAYS: u32 = 36_500;
 
 /// Configurações raiz do oni.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,6 +34,8 @@ pub struct Settings {
     pub adblock: AdblockSettings,
     /// Preferências do núcleo de IA (RF-13). Nunca guarda chaves de API.
     pub ai: AiSettings,
+    /// Retenção de dados locais (RF-11). `0` desliga a retenção do tipo.
+    pub data: DataSettings,
 }
 
 impl Default for Settings {
@@ -42,13 +46,14 @@ impl Default for Settings {
             privacy: PrivacySettings::default(),
             adblock: AdblockSettings::default(),
             ai: AiSettings::default(),
+            data: DataSettings::default(),
         }
     }
 }
 
 impl Settings {
     /// Valida as regras de integridade das configurações.
-    /// Exige `schema_version == SCHEMA_VERSION` e a seção `ai` bem formada.
+    /// Exige `schema_version == SCHEMA_VERSION` e as seções `ai` e `data` bem formadas.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ConfigError::Invalid(format!(
@@ -56,7 +61,52 @@ impl Settings {
                 self.schema_version
             )));
         }
-        self.ai.validate()
+        self.ai.validate()?;
+        self.data.validate()
+    }
+}
+
+/// Retenção configurável por tipo de dado local (RF-11).
+///
+/// Cada valor é o número máximo de dias que o tipo é mantido; `0` significa
+/// "nunca apaga por retenção". Achados `CRITICO` nunca são apagados por
+/// retenção, independentemente de `reports_days`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DataSettings {
+    /// Dias de retenção do histórico de navegação.
+    pub history_days: u32,
+    /// Dias de retenção de capturas (screenshots).
+    pub captures_days: u32,
+    /// Dias de retenção de relatórios/achados `Normal`.
+    pub reports_days: u32,
+}
+
+impl Default for DataSettings {
+    fn default() -> Self {
+        Self {
+            history_days: 90,
+            captures_days: 30,
+            reports_days: 180,
+        }
+    }
+}
+
+impl DataSettings {
+    /// Rejeita valores acima de [`MAX_RETENTION_DAYS`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, days) in [
+            ("data.history_days", self.history_days),
+            ("data.captures_days", self.captures_days),
+            ("data.reports_days", self.reports_days),
+        ] {
+            if days > MAX_RETENTION_DAYS {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be in 0..={MAX_RETENTION_DAYS}, got {days}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

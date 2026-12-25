@@ -73,7 +73,61 @@ fn defaults_are_the_documented_values() {
     assert_eq!(settings.ai.provider, "deepseek");
     assert_eq!(settings.ai.model, "deepseek-chat");
     assert!(settings.ai.base_urls.is_empty());
+    assert_eq!(settings.data.history_days, 90);
+    assert_eq!(settings.data.captures_days, 30);
+    assert_eq!(settings.data.reports_days, 180);
     settings.validate().unwrap();
+}
+
+#[test]
+fn data_settings_roundtrip_legacy_and_validation() {
+    let root = TempRoot::new("data-roundtrip");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    store
+        .update(|s| {
+            s.data.history_days = 7;
+            s.data.captures_days = 0;
+            s.data.reports_days = MAX_RETENTION_DAYS;
+        })
+        .unwrap();
+    let raw = read_json(&path);
+    assert_eq!(raw["data"]["history_days"], serde_json::json!(7));
+    assert_eq!(raw["data"]["captures_days"], serde_json::json!(0));
+    assert_eq!(
+        raw["data"]["reports_days"],
+        serde_json::json!(MAX_RETENTION_DAYS)
+    );
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings().data.history_days, 7);
+    assert_eq!(reopened.settings().data.captures_days, 0);
+    assert_eq!(reopened.settings().data.reports_days, MAX_RETENTION_DAYS);
+
+    // Arquivo anterior à seção `data`: defaults preenchem sem virar backup.
+    let legacy_path = root.path().join("legacy.json");
+    fs::write(
+        &legacy_path,
+        br#"{"schema_version": 1, "tor": {}, "privacy": {}, "adblock": {}, "ai": {}}"#,
+    )
+    .unwrap();
+    let legacy = ConfigStore::open(legacy_path.clone()).unwrap();
+    assert_eq!(legacy.settings().data, DataSettings::default());
+    assert!(!sibling(&legacy_path, ".bak").exists());
+
+    // Valores acima do teto são rejeitados sem tocar disco nem memória.
+    let before = store.settings().clone();
+    let disk_before = fs::read(&path).unwrap();
+    for mutate in [
+        Box::new(|s: &mut Settings| s.data.history_days = MAX_RETENTION_DAYS + 1) as Box<dyn Fn(&mut Settings)>,
+        Box::new(|s: &mut Settings| s.data.captures_days = u32::MAX),
+        Box::new(|s: &mut Settings| s.data.reports_days = MAX_RETENTION_DAYS + 1),
+    ] {
+        let err = store.update(mutate).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
+        assert_eq!(store.settings(), &before);
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+    }
 }
 
 #[test]

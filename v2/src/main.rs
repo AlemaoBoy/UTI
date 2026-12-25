@@ -8,6 +8,7 @@
 
 mod ai;
 mod app;
+mod data;
 mod ipc;
 mod permissions;
 mod screenshot;

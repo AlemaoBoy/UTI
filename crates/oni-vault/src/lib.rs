@@ -21,6 +21,7 @@
 #![deny(unsafe_code)]
 
 mod atomic;
+mod backup;
 mod crypto;
 mod findings;
 mod keystore;
@@ -28,6 +29,7 @@ mod keystore;
 #[cfg(test)]
 mod tests;
 
+pub use backup::{create_backup, open_backup, BACKUP_FORMAT, BACKUP_VERSION};
 pub use crypto::{wipe_file, KdfParams, Vault, VaultData, FORMAT, VERSION};
 pub use findings::{
     make_label, sanitize_component, AuditEvent, FindingMeta, FindingSource, FindingsStore, Level,

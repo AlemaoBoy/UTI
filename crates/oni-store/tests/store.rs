@@ -771,3 +771,54 @@ fn history_entry_is_serializable_and_comparable() {
     assert_eq!(decoded, original.clone());
     assert_ne!(decoded, entry("https://eq.example/", "Other", 9));
 }
+
+#[test]
+fn prune_older_than_keeps_order_and_resets_dedup_state() {
+    let tmp = TempDir::new("prune");
+    let path = tmp.file("history.jsonl");
+    let mut store = HistoryStore::open(&path).unwrap();
+    assert!(store.append("https://old.example/", "Old", 100).unwrap());
+    assert!(store.append("https://edge.example/", "Edge", 200).unwrap());
+    assert!(store.append("https://mid.example/", "Mid", 300).unwrap());
+    assert!(store.append("https://new.example/", "New", 400).unwrap());
+
+    // Strictly older than cutoff: 200 stays.
+    assert_eq!(store.prune_older_than(200).unwrap(), 1);
+    let kept: Vec<String> = store.entries().unwrap().into_iter().map(|e| e.url).collect();
+    assert_eq!(
+        kept,
+        vec![
+            "https://edge.example/",
+            "https://mid.example/",
+            "https://new.example/"
+        ]
+    );
+    assert!(!fs::read_to_string(&path).unwrap().contains("old.example"));
+    assert!(!tmp.file("history.jsonl.tmp").exists());
+
+    // Reopened store sees the same entries.
+    let reopened = HistoryStore::open(&path).unwrap();
+    assert_eq!(reopened.entries().unwrap().len(), 3);
+
+    // Dedup state was reset: the first kept entry is now the tail, so a visit
+    // to the last URL within the dedup window is still suppressed.
+    assert!(!store.append("https://new.example/", "Reload", 401).unwrap());
+    // A second prune with a later cutoff removes the rest.
+    assert_eq!(store.prune_older_than(1_000).unwrap(), 3);
+    assert!(store.entries().unwrap().is_empty());
+    assert_eq!(store.prune_older_than(1_000).unwrap(), 0);
+}
+
+#[test]
+fn prune_older_than_noop_keeps_file_and_handles_missing_file() {
+    let tmp = TempDir::new("prune-noop");
+    let path = tmp.file("history.jsonl");
+    let mut store = HistoryStore::open(&path).unwrap();
+    assert!(store.append("https://keep.example/", "Keep", 500).unwrap());
+    let before = fs::read(&path).unwrap();
+    assert_eq!(store.prune_older_than(0).unwrap(), 0);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(store.prune_older_than(100).unwrap(), 0);
+}

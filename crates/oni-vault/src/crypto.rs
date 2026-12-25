@@ -44,10 +44,10 @@ const BLOB_FORMAT: &str = "oni-vault-blob";
 /// Version for blob envelopes.
 const BLOB_VERSION: u32 = 1;
 
-const KEY_LEN: usize = 32;
-const NONCE_LEN: usize = 24;
-const SALT_LEN: usize = 32;
-const KDF_ALG: &str = "argon2id";
+pub(crate) const KEY_LEN: usize = 32;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const SALT_LEN: usize = 32;
+pub(crate) const KDF_ALG: &str = "argon2id";
 
 /// Associated data for the data ciphertext. Independent of the password so
 /// `change_password` never has to re-encrypt content.
@@ -207,16 +207,16 @@ impl VaultData {
 
 /// KDF header as stored on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct KdfBlock {
-    alg: String,
-    m_cost_kib: u32,
-    t_cost: u32,
-    p_cost: u32,
-    salt: String,
+pub(crate) struct KdfBlock {
+    pub(crate) alg: String,
+    pub(crate) m_cost_kib: u32,
+    pub(crate) t_cost: u32,
+    pub(crate) p_cost: u32,
+    pub(crate) salt: String,
 }
 
 impl KdfBlock {
-    fn params(&self) -> KdfParams {
+    pub(crate) fn params(&self) -> KdfParams {
         KdfParams {
             m_cost_kib: self.m_cost_kib,
             t_cost: self.t_cost,
@@ -236,9 +236,9 @@ impl KdfBlock {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Blob {
-    nonce: String,
-    ciphertext: String,
+pub(crate) struct Blob {
+    pub(crate) nonce: String,
+    pub(crate) ciphertext: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,25 +598,25 @@ fn parse_envelope(bytes: &[u8]) -> Result<Envelope, VaultError> {
     Ok(envelope)
 }
 
-fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, VaultError> {
+pub(crate) fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, VaultError> {
     B64.decode(value)
         .map_err(|e| VaultError::Format(format!("invalid base64 in {field}: {e}")))
 }
 
-fn decode_nonce(field: &str, value: &str) -> Result<[u8; NONCE_LEN], VaultError> {
+pub(crate) fn decode_nonce(field: &str, value: &str) -> Result<[u8; NONCE_LEN], VaultError> {
     let raw = decode_b64(field, value)?;
     raw.try_into()
         .map_err(|_| VaultError::Format(format!("{field} must be {NONCE_LEN} bytes")))
 }
 
-fn decode_salt(value: &str) -> Result<[u8; SALT_LEN], VaultError> {
+pub(crate) fn decode_salt(value: &str) -> Result<[u8; SALT_LEN], VaultError> {
     let raw = decode_b64("kdf.salt", value)?;
     raw.try_into()
         .map_err(|_| VaultError::Format(format!("kdf.salt must be {SALT_LEN} bytes")))
 }
 
 /// Derives the 32-byte KEK with Argon2id. The derived key is zeroized on drop.
-fn derive_kek(
+pub(crate) fn derive_kek(
     password: &str,
     salt: &[u8],
     kdf: &KdfParams,
@@ -635,7 +635,7 @@ fn derive_kek(
     Ok(key)
 }
 
-fn aead_encrypt(
+pub(crate) fn aead_encrypt(
     key: &[u8; KEY_LEN],
     aad: &[u8],
     plaintext: &[u8],
@@ -655,7 +655,7 @@ fn aead_encrypt(
     Ok((nonce, ciphertext))
 }
 
-fn aead_decrypt(
+pub(crate) fn aead_decrypt(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
     aad: &[u8],

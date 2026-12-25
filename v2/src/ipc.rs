@@ -369,6 +369,20 @@ pub enum InternalRequest {
     SetHttpsOnly(bool),
     SetBlockThirdPartyCookies(bool),
     SetTrimReferrer(bool),
+    /// v2.9 — retenção configurável por tipo (dias; 0 = nunca apaga).
+    SetRetention {
+        history_days: u32,
+        captures_days: u32,
+        reports_days: u32,
+    },
+    /// v2.9 — exporta todos os relatórios (JSON + HTML) para `exports/`.
+    ExportReports,
+    /// v2.9 — cria backup criptografado do perfil com a senha dada.
+    CreateBackup { password: String },
+    /// v2.9 — restaura o backup criptografado padrão com a senha dada.
+    RestoreBackup { password: String },
+    /// v2.9 — wipe manual confirmado do perfil e do vault.
+    WipeData,
 }
 
 /// Parse de mensagens `type: "internal"` emitidas pelas páginas do `oni-about`.
@@ -450,8 +464,44 @@ pub fn parse_internal_request(body: &str) -> Option<InternalRequest> {
         "setTrimReferrer" => Some(InternalRequest::SetTrimReferrer(
             value.get("enabled")?.as_bool()?,
         )),
+        "setRetention" => Some(InternalRequest::SetRetention {
+            history_days: valid_retention_days(value.get("historyDays"))?,
+            captures_days: valid_retention_days(value.get("capturesDays"))?,
+            reports_days: valid_retention_days(value.get("reportsDays"))?,
+        }),
+        "exportReports" => Some(InternalRequest::ExportReports),
+        "createBackup" => Some(InternalRequest::CreateBackup {
+            password: valid_backup_password(value.get("password")?.as_str()?)?,
+        }),
+        "restoreBackup" => Some(InternalRequest::RestoreBackup {
+            password: valid_backup_password(value.get("password")?.as_str()?)?,
+        }),
+        "wipeData" => {
+            if !value.get("confirm")?.as_bool()? {
+                return None;
+            }
+            Some(InternalRequest::WipeData)
+        }
         _ => None,
     }
+}
+
+/// Dias de retenção no IPC: inteiro 0..=`MAX_RETENTION_DAYS` (0 = nunca apaga).
+fn valid_retention_days(value: Option<&Value>) -> Option<u32> {
+    let days = value?.as_u64()?;
+    if days > u64::from(oni_config::MAX_RETENTION_DAYS) {
+        return None;
+    }
+    u32::try_from(days).ok()
+}
+
+/// Senha de backup no IPC: 8..=128 caracteres, sem controle.
+fn valid_backup_password(raw: &str) -> Option<String> {
+    if raw.len() > MAX_CONTENT_IPC_BYTES {
+        return None;
+    }
+    crate::data::validate_backup_password(raw).ok()?;
+    Some(raw.to_string())
 }
 
 /// Host da allowlist: normalizado (trim, pontos das pontas, minúsculas),
@@ -1012,6 +1062,40 @@ mod tests {
             let msg = format!(r#"{{"type":"internal","action":"{action}","enabled":false}}"#);
             assert_eq!(parse_internal_request(&msg), Some(expected));
         }
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"setRetention","historyDays":30,"capturesDays":0,"reportsDays":36500}"#
+            ),
+            Some(InternalRequest::SetRetention {
+                history_days: 30,
+                captures_days: 0,
+                reports_days: 36_500,
+            })
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"exportReports"}"#),
+            Some(InternalRequest::ExportReports)
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"createBackup","password":"senha-forte-123"}"#
+            ),
+            Some(InternalRequest::CreateBackup {
+                password: "senha-forte-123".into(),
+            })
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"restoreBackup","password":"senha-forte-123"}"#
+            ),
+            Some(InternalRequest::RestoreBackup {
+                password: "senha-forte-123".into(),
+            })
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"wipeData","confirm":true}"#),
+            Some(InternalRequest::WipeData)
+        );
         for (action, expected) in [
             ("setDisableQuic", InternalRequest::SetDisableQuic(true)),
             ("setDisableWebrtc", InternalRequest::SetDisableWebrtc(true)),
@@ -1176,6 +1260,43 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn rejects_bad_data_management_requests() {
+        for msg in [
+            r#"{"type":"internal","action":"setRetention"}"#,
+            r#"{"type":"internal","action":"setRetention","historyDays":1,"capturesDays":2}"#,
+            r#"{"type":"internal","action":"setRetention","historyDays":36501,"capturesDays":2,"reportsDays":3}"#,
+            r#"{"type":"internal","action":"setRetention","historyDays":-1,"capturesDays":2,"reportsDays":3}"#,
+            r#"{"type":"internal","action":"setRetention","historyDays":"30","capturesDays":2,"reportsDays":3}"#,
+            r#"{"type":"internal","action":"createBackup"}"#,
+            r#"{"type":"internal","action":"createBackup","password":"curta"}"#,
+            r#"{"type":"internal","action":"createBackup","password":"1234567\u0000"}"#,
+            r#"{"type":"internal","action":"restoreBackup"}"#,
+            r#"{"type":"internal","action":"restoreBackup","password":12345678}"#,
+            r#"{"type":"internal","action":"restoreBackup","password":"curta"}"#,
+            r#"{"type":"internal","action":"wipeData"}"#,
+            r#"{"type":"internal","action":"wipeData","confirm":false}"#,
+            r#"{"type":"internal","action":"wipeData","confirm":"yes"}"#,
+        ] {
+            assert_eq!(parse_internal_request(msg), None, "aceitou: {msg}");
+        }
+        let long = format!(
+            r#"{{"type":"internal","action":"createBackup","password":"{}"}}"#,
+            "a".repeat(129)
+        );
+        assert_eq!(parse_internal_request(&long), None);
+        let longest_ok = format!(
+            r#"{{"type":"internal","action":"createBackup","password":"{}"}}"#,
+            "a".repeat(128)
+        );
+        assert!(parse_internal_request(&longest_ok).is_some());
+        let padded = format!(
+            r#"{{"type":"internal","action":"exportReports"}}{}"#,
+            " ".repeat(MAX_CONTENT_IPC_BYTES)
+        );
+        assert_eq!(parse_internal_request(&padded), None);
     }
 
     #[test]

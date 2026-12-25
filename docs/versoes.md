@@ -17,7 +17,7 @@
 | `v2.6` | Configurações + anti-tracking base | menu de configurações com opções reais; cookies de terceiros, referrer, HTTPS-Only, WebRTC/QUIC/DNS | concluído |
 | `v2.7` | IA nativa — núcleo | crate `oni-ai`: `trait AiProvider` (SSE streaming + tool calling), adaptadores DeepSeek/OpenAI/Claude, painel lateral, chaves no cofre, contexto texto/DOM + logs, botão "Enviar contexto atual para a IA" | concluído |
 | `v2.8` | IA nativa — contexto e ações | screenshot da viewport (multimodal), tool calling com ferramentas nativas + confirmação, input nativo mouse/teclado (Win32); download de vídeo (spike) | concluído |
-| `v2.9` | Vault cifrado | Argon2id + XChaCha20-Poly1305, retenção/wipe, keystore do SO | planejado |
+| `v2.9` | Vault cifrado | Argon2id + XChaCha20-Poly1305, backup criptografado portátil, retenção por tipo (histórico, capturas, relatórios; CRITICO preservado), exportação JSON/HTML com rótulo/severidade, wipe confirmado | concluído |
 | `v3` | Scanner + classificação | scanner de dados sensíveis; `Normal` × `CRITICO`; `vault/findings/{normal,critico}/`; destaque e ordem | planejado |
 | `v3.1` | Auditoria ativa | console/rede/DOM com caps; automática em `.onion`, manual em clearnet; visualizador/export | planejado |
 | `v3.2` | Toolchain Gecko | MSVC/clang/Node + spike Gecko/Tor Browser; baseline de RAM/startup | planejado |

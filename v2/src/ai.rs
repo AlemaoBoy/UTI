@@ -107,7 +107,7 @@ fn vault_missing(err: &VaultError) -> bool {
 }
 
 /// Senha do vault derivada da chave selada no keystore (hex de 32 bytes).
-fn vault_password(key: &[u8; 32]) -> String {
+pub(crate) fn vault_password(key: &[u8; 32]) -> String {
     let mut password = String::with_capacity(VAULT_PASSWORD_PREFIX.len() + 64);
     password.push_str(VAULT_PASSWORD_PREFIX);
     for byte in key {

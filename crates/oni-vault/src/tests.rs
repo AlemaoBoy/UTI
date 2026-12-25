@@ -1236,3 +1236,97 @@ fn sealed_reports_roundtrip_through_findings_store() {
     ));
     assert_eq!(store.list().unwrap().len(), 1);
 }
+
+#[test]
+fn portable_backup_roundtrip_wrong_password_and_tamper() {
+    use base64::Engine as _;
+    let payload = br#"{"kind":"oni-backup","secret":"sk-test-value"}"#;
+    let bytes = create_backup(PASSWORD, KdfParams::fast_for_tests(), payload).unwrap();
+
+    // Whitespace-free JSON with the documented format/version and no plaintext.
+    let raw: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(raw["format"], json!(BACKUP_FORMAT));
+    assert_eq!(raw["version"], json!(BACKUP_VERSION));
+    assert_eq!(raw["kdf"]["alg"], json!("argon2id"));
+    assert!(raw.get("wrapped_key").is_none());
+    assert!(!String::from_utf8_lossy(&bytes).contains("sk-test-value"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("oni-backup"));
+
+    assert_eq!(
+        open_backup(PASSWORD, &bytes).unwrap(),
+        payload.to_vec()
+    );
+    // Fresh salt/nonce on every call.
+    let second = create_backup(PASSWORD, KdfParams::fast_for_tests(), payload).unwrap();
+    assert_ne!(bytes, second);
+    assert_eq!(open_backup(PASSWORD, &second).unwrap(), payload.to_vec());
+
+    // Wrong password and wrong key are indistinguishable rejection errors.
+    assert!(matches!(
+        open_backup(NEW_PASSWORD, &bytes),
+        Err(VaultError::WrongPassword)
+    ));
+
+    // Tampering with the ciphertext fails authentication.
+    let mut tampered: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut ct = base64::engine::general_purpose::STANDARD
+        .decode(tampered["ciphertext"].as_str().unwrap())
+        .unwrap();
+    ct[0] ^= 0x01;
+    tampered["ciphertext"] = json!(base64::engine::general_purpose::STANDARD.encode(ct));
+    let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+    assert!(matches!(
+        open_backup(PASSWORD, &tampered_bytes),
+        Err(VaultError::WrongPassword)
+    ));
+
+    // Tampering with the KDF header fails authentication (AAD binds it).
+    let mut header: Value = serde_json::from_slice(&bytes).unwrap();
+    header["kdf"]["t_cost"] = json!(header["kdf"]["t_cost"].as_u64().unwrap() + 1);
+    let header_bytes = serde_json::to_vec(&header).unwrap();
+    assert!(matches!(
+        open_backup(PASSWORD, &header_bytes),
+        Err(VaultError::WrongPassword)
+    ));
+
+    // Format, version and KDF validation errors are explicit.
+    let mut bad_format: Value = serde_json::from_slice(&bytes).unwrap();
+    bad_format["format"] = json!("something-else");
+    assert!(matches!(
+        open_backup(
+            PASSWORD,
+            &serde_json::to_vec(&bad_format).unwrap()
+        ),
+        Err(VaultError::Format(_))
+    ));
+    let mut bad_version: Value = serde_json::from_slice(&bytes).unwrap();
+    bad_version["version"] = json!(99);
+    assert!(matches!(
+        open_backup(
+            PASSWORD,
+            &serde_json::to_vec(&bad_version).unwrap()
+        ),
+        Err(VaultError::UnsupportedVersion(99))
+    ));
+    let mut bad_kdf: Value = serde_json::from_slice(&bytes).unwrap();
+    bad_kdf["kdf"]["alg"] = json!("scrypt");
+    assert!(matches!(
+        open_backup(PASSWORD, &serde_json::to_vec(&bad_kdf).unwrap()),
+        Err(VaultError::UnsupportedKdf(_))
+    ));
+    assert!(matches!(
+        open_backup(PASSWORD, b"not json"),
+        Err(VaultError::Format(_))
+    ));
+
+    // Invalid cost parameters are rejected on create.
+    let invalid = KdfParams {
+        m_cost_kib: 1,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    assert!(matches!(
+        create_backup(PASSWORD, invalid, payload),
+        Err(VaultError::InvalidKdf(_))
+    ));
+}

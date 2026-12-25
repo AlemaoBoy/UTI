@@ -54,7 +54,9 @@ use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDe
 use oni_store::HistoryStore;
 
 use crate::ai::{AiMessage as StoredAiMessage, AiStore};
+use crate::data;
 use crate::{screenshot, win_input};
+use oni_vault::KdfParams;
 use crate::ipc::{
     self, ai_delta_script, ai_done_script, ai_error_script, ai_state_script, parse_ai_request,
     parse_console_log, set_ai_open_script, AiMessageView, AiModelView, AiOnionWarningView,
@@ -681,6 +683,15 @@ pub struct AboutState {
     pub adblock_update_status: Option<String>,
     pub adblock_update_ok: Option<bool>,
     pub adblock_last_error: Option<String>,
+    pub retention_history_days: u32,
+    pub retention_captures_days: u32,
+    pub retention_reports_days: u32,
+    pub findings_total: usize,
+    pub findings_critico: usize,
+    pub backup_exists: bool,
+    pub backup_size_bytes: u64,
+    pub data_status: Option<String>,
+    pub data_ok: Option<bool>,
 }
 
 impl AboutState {
@@ -706,6 +717,15 @@ impl AboutState {
             adblock_update_status: self.adblock_update_status.clone(),
             adblock_update_ok: self.adblock_update_ok,
             adblock_last_error: self.adblock_last_error.clone(),
+            retention_history_days: self.retention_history_days,
+            retention_captures_days: self.retention_captures_days,
+            retention_reports_days: self.retention_reports_days,
+            findings_total: self.findings_total,
+            findings_critico: self.findings_critico,
+            backup_exists: self.backup_exists,
+            backup_size_bytes: self.backup_size_bytes,
+            data_status: self.data_status.clone(),
+            data_ok: self.data_ok,
         }
     }
 }
@@ -1635,6 +1655,7 @@ fn smoke_socks_connect(port: u16, host: &str, target_port: u16) -> std::io::Resu
 
 pub struct App {
     window: Window,
+    data_dir: PathBuf,
     chrome: WebView,
     web_context: WebContext,
     tabs: Vec<Tab>,
@@ -1831,6 +1852,7 @@ impl App {
                 allowed: rule.allowed,
             })
             .collect();
+        let profile_summary = data::profile_summary(&data_dir);
         let about_state = Arc::new(Mutex::new(AboutState {
             version: VERSION.to_string(),
             tor: TorStateView::Off,
@@ -1852,6 +1874,15 @@ impl App {
             adblock_update_status: None,
             adblock_update_ok: None,
             adblock_last_error: None,
+            retention_history_days: settings.data.history_days,
+            retention_captures_days: settings.data.captures_days,
+            retention_reports_days: settings.data.reports_days,
+            findings_total: profile_summary.findings_total,
+            findings_critico: profile_summary.findings_critico,
+            backup_exists: profile_summary.backup_exists,
+            backup_size_bytes: profile_summary.backup_size_bytes,
+            data_status: None,
+            data_ok: None,
         }));
 
         let ai_mock = if smoke.is_some() {
@@ -1862,6 +1893,7 @@ impl App {
 
         let mut app = Self {
             window,
+            data_dir: data_dir.clone(),
             chrome,
             web_context,
             tabs: Vec::new(),
@@ -2214,6 +2246,14 @@ impl App {
             guard.adblock_update_status = None;
             guard.adblock_update_ok = None;
         }
+        guard.retention_history_days = settings.data.history_days;
+        guard.retention_captures_days = settings.data.captures_days;
+        guard.retention_reports_days = settings.data.reports_days;
+        let summary = data::profile_summary(&self.data_dir);
+        guard.findings_total = summary.findings_total;
+        guard.findings_critico = summary.findings_critico;
+        guard.backup_exists = summary.backup_exists;
+        guard.backup_size_bytes = summary.backup_size_bytes;
     }
 
     /// Reconstrói o instantâneo do histórico exibido nas páginas internas
@@ -3929,7 +3969,200 @@ impl App {
             InternalRequest::SetTrimReferrer(enabled) => {
                 self.set_privacy_flag(|privacy| privacy.trim_referrer = enabled);
             }
+            InternalRequest::SetRetention {
+                history_days,
+                captures_days,
+                reports_days,
+            } => {
+                let next = oni_config::DataSettings {
+                    history_days,
+                    captures_days,
+                    reports_days,
+                };
+                let outcome = (|| -> Result<String, String> {
+                    next.validate()
+                        .map_err(|err| format!("Retenção inválida: {err}"))?;
+                    self.config
+                        .update(|settings| settings.data = next.clone())
+                        .map_err(|err| format!("Falha ao salvar configuração: {err}"))?;
+                    let report = data::apply_retention(&self.data_dir, &next, now_ms())
+                        .map_err(|err| format!("Falha ao aplicar retenção: {err}"))?;
+                    if report.history_removed > 0 {
+                        self.history =
+                            HistoryStore::open(data::history_path(&self.data_dir)).ok();
+                        self.refresh_about_history();
+                    }
+                    Ok(format!(
+                        "Retenção aplicada: {} histórico, {} capturas, {} relatórios Normal removidos; CRITICO preservados.",
+                        report.history_removed, report.captures_removed, report.reports_removed
+                    ))
+                })();
+                self.finish_data_action(outcome);
+            }
+            InternalRequest::ExportReports => {
+                let outcome = (|| -> Result<String, String> {
+                    let store = data::findings_store(&self.data_dir);
+                    let out_dir = data::exports_dir(&self.data_dir);
+                    let files = data::export_all_reports(&store, &out_dir)
+                        .map_err(|err| format!("Falha ao exportar relatórios: {err}"))?;
+                    if files.is_empty() {
+                        Ok("Nenhum relatório para exportar.".to_string())
+                    } else {
+                        Ok(format!(
+                            "Relatórios exportados: {} arquivo(s) em exports/ (JSON e HTML, CRITICO em destaque).",
+                            files.len()
+                        ))
+                    }
+                })();
+                self.finish_data_action(outcome);
+            }
+            InternalRequest::CreateBackup { password } => {
+                let outcome = data::create_backup_file(
+                    &self.data_dir,
+                    &password,
+                    KdfParams::default(),
+                    now_ms(),
+                )
+                .map(|info| {
+                    format!(
+                        "Backup criptografado criado: backups/oni-backup.oni ({} bytes, {} achados, {} segredos, {} itens).",
+                        info.size_bytes, info.findings, info.secrets, info.items
+                    )
+                })
+                .map_err(|err| format!("Falha ao criar backup: {err}"));
+                self.finish_data_action(outcome);
+            }
+            InternalRequest::RestoreBackup { password } => {
+                let outcome = match data::restore_backup_file(
+                    &self.data_dir,
+                    &password,
+                    &data::default_backup_path(&self.data_dir),
+                    now_ms(),
+                ) {
+                    Ok(report) => {
+                        self.reload_profile_from_disk();
+                        let vault_part = if report.vault_restored {
+                            format!(
+                                "cofre com {} segredos e {} itens restaurado",
+                                report.secrets_restored, report.items_restored
+                            )
+                        } else {
+                            "cofre vazio".to_string()
+                        };
+                        Ok(format!(
+                            "Backup restaurado: {} achados, {} entradas de histórico, {}.",
+                            report.findings_restored, report.history_restored, vault_part
+                        ))
+                    }
+                    Err(data::DataError::Vault(oni_vault::VaultError::WrongPassword)) => {
+                        Err("Senha incorreta ou backup adulterado.".to_string())
+                    }
+                    Err(err) => Err(format!("Falha ao restaurar backup: {err}")),
+                };
+                self.finish_data_action(outcome);
+            }
+            InternalRequest::WipeData => {
+                let outcome = match data::wipe_profile(&self.data_dir, true) {
+                    Ok(report) => {
+                        self.reload_profile_from_disk();
+                        if let Ok(mut store) = self.permissions.lock() {
+                            *store = PermissionStore::new(data::permissions_path(&self.data_dir));
+                        }
+                        self.downloads.clear();
+                        let locked_note = if report.locked > 0 {
+                            format!(
+                                "; {} itens em uso pelo WebView2 serão liberados ao fechar",
+                                report.locked
+                            )
+                        } else {
+                            String::new()
+                        };
+                        Ok(format!(
+                            "Wipe concluído: {} arquivos apagados, {} pastas removidas{}.",
+                            report.files_wiped, report.dirs_removed, locked_note
+                        ))
+                    }
+                    Err(err) => Err(format!("Falha no wipe: {err}")),
+                };
+                self.finish_data_action(outcome);
+            }
         }
+    }
+
+    /// Registra o resultado da última ação de dados na página de configurações.
+    fn finish_data_action(&mut self, result: Result<String, String>) {
+        if let Ok(mut guard) = self.about_state.lock() {
+            match result {
+                Ok(message) => {
+                    guard.data_status = Some(message);
+                    guard.data_ok = Some(true);
+                }
+                Err(message) => {
+                    guard.data_status = Some(message);
+                    guard.data_ok = Some(false);
+                }
+            }
+        }
+        self.sync_about();
+        self.refresh_active_internal();
+        self.push_state();
+    }
+
+    /// Recarrega configuração, histórico e cofre de IA após restore/wipe.
+    fn reload_profile_from_disk(&mut self) {
+        match ConfigStore::open(data::settings_path(&self.data_dir)) {
+            Ok(store) => self.config = store,
+            Err(err) => eprintln!("[oni] configurações após operação de dados: {err}"),
+        }
+        self.history = HistoryStore::open(data::history_path(&self.data_dir)).ok();
+        self.apply_loaded_settings();
+        self.refresh_about_history();
+        self.reset_ai_after_data_change();
+    }
+
+    /// Reaplica as configurações carregadas do disco ao runtime (flags e netd).
+    fn apply_loaded_settings(&mut self) {
+        let settings = self.config.settings().clone();
+        self.route_all_flag
+            .store(settings.tor.route_clearnet_via_tor, Ordering::Relaxed);
+        self.trim_referrer_flag
+            .store(settings.privacy.trim_referrer, Ordering::Relaxed);
+        self.deny_permissions_flag
+            .store(settings.privacy.deny_device_permissions, Ordering::Relaxed);
+        self.netd_handle
+            .set_route_clearnet_via_tor(settings.tor.route_clearnet_via_tor);
+        self.netd_handle.set_https_only(settings.privacy.https_only);
+        self.netd_handle.set_adblock_enabled(settings.adblock.enabled);
+        let current = self.netd_handle.adblock_allowlist();
+        for host in &current {
+            if !settings.adblock.allowlist.contains(host) {
+                self.netd_handle.adblock_remove_site(host);
+            }
+        }
+        for host in &settings.adblock.allowlist {
+            if !current.contains(host) {
+                self.netd_handle.adblock_allow_site(host);
+            }
+        }
+    }
+
+    /// Limpa o estado em memória do painel de IA (cofre restaurado ou apagado).
+    fn reset_ai_after_data_change(&mut self) {
+        self.ai_gen += 1;
+        self.ai_cancel.store(true, Ordering::Relaxed);
+        self.ai_busy = false;
+        self.ai_stream_text.clear();
+        self.ai_error.clear();
+        self.ai_status.clear();
+        self.ai_pending_onion = None;
+        self.ai_pending_send = None;
+        self.ai_tool_loop = None;
+        self.ai_tool_prompt = None;
+        self.ai_context_capture = None;
+        self.ai_messages.clear();
+        self.ai_history_loaded = false;
+        self.ai_store = AiStore::new(data::vault_dir(&self.data_dir));
+        self.push_ai_state();
     }
 
     /// Persiste um ajuste de privacidade e sincroniza o estado exibido.
@@ -4587,6 +4820,420 @@ impl App {
             Ok(value) => Some(Ok(value)),
             Err(err) => Some(Err(err)),
         }
+    }
+
+    /// v2.9 — semeia achados/histórico/capturas antigos para testar retenção.
+    fn smoke_seed_data_fixtures(&mut self, now: u64) -> Result<(), String> {
+        use oni_vault::{FindingMeta, FindingSource, Level};
+        let day = 86_400_000u64;
+        let old = now.saturating_sub(400 * day);
+        let recent = now.saturating_sub(day);
+        let store = data::findings_store(&self.data_dir);
+        let make = |id: &str, host: &str, level: Level, captured: u64| FindingMeta {
+            id: id.to_string(),
+            label: String::new(),
+            level,
+            host: host.to_string(),
+            url: format!("https://{host}/"),
+            title: format!("Achado {id}"),
+            source: FindingSource::ManualClearnet,
+            category: "smoke".to_string(),
+            rule_id: "smoke-rule".to_string(),
+            captured_at_ms: captured,
+            evidence_hash: "hash-smoke".to_string(),
+            status: "novo".to_string(),
+        };
+        store
+            .save(
+                &make("smoke-normal-old", "old-normal.example", Level::Normal, old),
+                r#"{"summary":"normal antigo"}"#.as_bytes(),
+            )
+            .map_err(|err| format!("fixture normal antiga: {err}"))?;
+        store
+            .save(
+                &make("smoke-normal-new", "new-normal.example", Level::Normal, recent),
+                r#"{"summary":"normal recente"}"#.as_bytes(),
+            )
+            .map_err(|err| format!("fixture normal recente: {err}"))?;
+        store
+            .save(
+                &make("smoke-critico-old", "critico.example", Level::Critico, old),
+                r#"{"summary":"crítico antigo"}"#.as_bytes(),
+            )
+            .map_err(|err| format!("fixture critico: {err}"))?;
+
+        let cap = data::captures_dir(&self.data_dir);
+        let _ = std::fs::remove_dir_all(&cap);
+        std::fs::create_dir_all(&cap).map_err(|err| format!("captures dir: {err}"))?;
+        let old_cap = cap.join("old.png");
+        let new_cap = cap.join("new.png");
+        std::fs::write(&old_cap, b"old").map_err(|err| format!("captura antiga: {err}"))?;
+        std::fs::write(&new_cap, b"new").map_err(|err| format!("captura nova: {err}"))?;
+        let old_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(400 * 86_400))
+            .unwrap_or(UNIX_EPOCH);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_cap)
+            .map_err(|err| format!("abrir captura antiga: {err}"))?;
+        file.set_times(std::fs::FileTimes::new().set_modified(old_time))
+            .map_err(|err| format!("mtime captura antiga: {err}"))?;
+
+        let _ = std::fs::remove_dir_all(data::exports_dir(&self.data_dir));
+
+        if let Some(history) = self.history.as_mut() {
+            history
+                .append("https://old.example/", "Antigo", old)
+                .map_err(|err| format!("histórico antigo: {err}"))?;
+        } else {
+            return Err("history store ausente no smoke".to_string());
+        }
+        Ok(())
+    }
+
+    /// v2.9 — confere os arquivos exportados (JSON/HTML) de cada achado.
+    fn smoke_check_exports(&self) -> Result<(), String> {
+        let store = data::findings_store(&self.data_dir);
+        let list = store.list().map_err(|err| format!("list findings: {err}"))?;
+        if list.len() != 2 {
+            return Err(format!(
+                "esperava 2 achados após retenção, veio {}",
+                list.len()
+            ));
+        }
+        if list[0].id != "smoke-critico-old" || data::level_name(list[0].level) != "CRITICO" {
+            return Err(format!(
+                "CRITICO deveria vir primeiro: {:?}",
+                list.iter().map(|meta| meta.id.as_str()).collect::<Vec<_>>()
+            ));
+        }
+        let out_dir = data::exports_dir(&self.data_dir);
+        for meta in &list {
+            let json_path = out_dir.join(data::report_filename(&meta.label, "json"));
+            let html_path = out_dir.join(data::report_filename(&meta.label, "html"));
+            let json_text = std::fs::read_to_string(&json_path)
+                .map_err(|err| format!("export JSON ausente {}: {err}", json_path.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&json_text)
+                .map_err(|err| format!("export JSON inválido: {err}"))?;
+            let is_critico = meta.id == "smoke-critico-old";
+            let expected_level = if is_critico { "CRITICO" } else { "NORMAL" };
+            if value.get("level").and_then(|v| v.as_str()) != Some(expected_level) {
+                return Err(format!("level errado no JSON de {}: {json_text}", meta.id));
+            }
+            if value.get("label").and_then(|v| v.as_str()) != Some(meta.label.as_str()) {
+                return Err(format!("label errado no JSON de {}", meta.id));
+            }
+            if value.get("critical").and_then(|v| v.as_bool()) != Some(is_critico) {
+                return Err(format!("critical errado no JSON de {}", meta.id));
+            }
+            let html_text = std::fs::read_to_string(&html_path)
+                .map_err(|err| format!("export HTML ausente {}: {err}", html_path.display()))?;
+            let json_name = json_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let html_name = html_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_critico {
+                if !json_name.ends_with(" CRITICO.json") || !html_name.ends_with(" CRITICO.html") {
+                    return Err(format!(
+                        "nome do export não mantém CRITICO: {json_name} / {html_name}"
+                    ));
+                }
+                for needle in [
+                    "#b91c1c",
+                    "class=\"banner critico\"",
+                    "class=\"box critico\"",
+                    ">CRITICO<",
+                    meta.label.as_str(),
+                ] {
+                    if !html_text.contains(needle) {
+                        return Err(format!("HTML CRITICO sem {needle:?}"));
+                    }
+                }
+            } else {
+                for needle in ["badge normal", ">NORMAL<", meta.label.as_str()] {
+                    if !html_text.contains(needle) {
+                        return Err(format!("HTML Normal sem {needle:?}"));
+                    }
+                }
+                if html_text.contains("class=\"banner critico\"")
+                    || html_text.contains("class=\"box critico\"")
+                {
+                    return Err("HTML Normal recebeu destaque CRITICO".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// v2.9 — restaura o backup numa instalação nova (outra pasta) e rejeita senha errada.
+    fn smoke_check_portable_restore(&self, bytes: &[u8]) -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "oni-smoke-restore-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let fresh = base.join("fresh");
+        let wrong = base.join("wrong");
+        std::fs::create_dir_all(&fresh).map_err(|err| format!("fresh dir: {err}"))?;
+        std::fs::create_dir_all(&wrong).map_err(|err| format!("wrong dir: {err}"))?;
+        let result = (|| -> Result<(), String> {
+            let report = data::restore_backup_bytes(&fresh, "senha-oni-v2.9", bytes, now_ms())
+                .map_err(|err| format!("restore em instalação nova falhou: {err}"))?;
+            if report.findings_restored != 2 {
+                return Err(format!(
+                    "restore novos: esperava 2 achados, veio {}",
+                    report.findings_restored
+                ));
+            }
+            if !report.config_restored {
+                return Err("restore novos: configuração não restaurada".to_string());
+            }
+            if report.history_restored == 0 {
+                return Err("restore novos: histórico vazio".to_string());
+            }
+            let store = data::findings_store(&fresh);
+            let list = store.list().map_err(|err| format!("restore list: {err}"))?;
+            if list.len() != 2
+                || list[0].id != "smoke-critico-old"
+                || data::level_name(list[0].level) != "CRITICO"
+            {
+                return Err("restore novos: achados fora de ordem ou CRITICO ausente".to_string());
+            }
+            let json = data::export_report_json(&store, "smoke-critico-old")
+                .map_err(|err| format!("restore export JSON: {err}"))?;
+            let value: serde_json::Value = serde_json::from_str(&json.content)
+                .map_err(|err| format!("restore export JSON inválido: {err}"))?;
+            if value.get("level").and_then(|v| v.as_str()) != Some("CRITICO") {
+                return Err("restore novos: export perdeu severidade CRITICO".to_string());
+            }
+            if !json.filename.ends_with(" CRITICO.json") {
+                return Err(format!(
+                    "restore novos: nome sem rótulo CRITICO: {}",
+                    json.filename
+                ));
+            }
+            let err = data::restore_backup_bytes(&wrong, "senha-errada-123", bytes, now_ms());
+            if !matches!(
+                err,
+                Err(data::DataError::Vault(oni_vault::VaultError::WrongPassword))
+            ) {
+                return Err(format!(
+                    "senha errada deveria falhar com WrongPassword: {err:?}"
+                ));
+            }
+            let leftovers = std::fs::read_dir(&wrong).map(|dir| dir.count()).unwrap_or(1);
+            if leftovers != 0 {
+                return Err("senha errada gravou arquivos no destino".to_string());
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        result
+    }
+
+    /// v2.9 — estado atual da última ação de dados (status, sucesso).
+    fn smoke_data_status(&self) -> (Option<String>, Option<bool>) {
+        self.about_state
+            .lock()
+            .map(|guard| (guard.data_status.clone(), guard.data_ok))
+            .unwrap_or((None, None))
+    }
+
+    /// v2.9 — confere retenção aplicada (achados, capturas, histórico e config).
+    fn smoke_verify_retention(&self) -> Result<(), String> {
+        let store = data::findings_store(&self.data_dir);
+        let list = store.list().map_err(|err| format!("list findings: {err}"))?;
+        let ids: Vec<&str> = list.iter().map(|meta| meta.id.as_str()).collect();
+        if list.len() != 2 || ids != vec!["smoke-critico-old", "smoke-normal-new"] {
+            return Err(format!(
+                "retenção manteve achados errados (esperava critico-old + normal-new): {ids:?}"
+            ));
+        }
+        if data::level_name(list[0].level) != "CRITICO" {
+            return Err("CRITICO deveria vir primeiro após retenção".to_string());
+        }
+        let cap = data::captures_dir(&self.data_dir);
+        if cap.join("old.png").exists() {
+            return Err("captura antiga não foi removida".to_string());
+        }
+        if !cap.join("new.png").exists() {
+            return Err("captura recente foi removida".to_string());
+        }
+        let entries = self
+            .history
+            .as_ref()
+            .ok_or_else(|| "history store ausente".to_string())?
+            .entries()
+            .map_err(|err| format!("history entries: {err}"))?;
+        if entries.iter().any(|entry| entry.url.contains("old.example")) {
+            return Err("histórico antigo não foi removido".to_string());
+        }
+        if entries.is_empty() {
+            return Err("retenção apagou histórico recente".to_string());
+        }
+        let data = self.config.settings().data.clone();
+        if (data.history_days, data.captures_days, data.reports_days) != (90, 30, 180) {
+            return Err(format!(
+                "config de retenção não persistiu: {:?}",
+                (data.history_days, data.captures_days, data.reports_days)
+            ));
+        }
+        let (status, ok) = self.smoke_data_status();
+        if ok != Some(true) {
+            return Err(format!("data_ok esperado true após retenção: {status:?}"));
+        }
+        let guard = self
+            .about_state
+            .lock()
+            .map_err(|_| "about_state envenenado".to_string())?;
+        if guard.findings_total != 2 || guard.findings_critico != 1 {
+            return Err(format!(
+                "resumo de achados errado: total={} critico={}",
+                guard.findings_total, guard.findings_critico
+            ));
+        }
+        if guard.retention_history_days != 90
+            || guard.retention_captures_days != 30
+            || guard.retention_reports_days != 180
+        {
+            return Err("AboutState não refletiu a retenção salva".to_string());
+        }
+        if guard.backup_exists {
+            return Err("backup não deveria existir antes da criação".to_string());
+        }
+        Ok(())
+    }
+
+    /// v2.9 — confere o backup criado e o resumo no estado.
+    fn smoke_verify_backup_file(&self) -> Result<Vec<u8>, String> {
+        let path = data::default_backup_path(&self.data_dir);
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("backup ausente em {}: {err}", path.display()))?;
+        if bytes.is_empty() {
+            return Err("backup criado vazio".to_string());
+        }
+        let guard = self
+            .about_state
+            .lock()
+            .map_err(|_| "about_state envenenado".to_string())?;
+        if !guard.backup_exists || guard.backup_size_bytes != bytes.len() as u64 {
+            return Err(format!(
+                "resumo do backup errado: exists={} size={} real={}",
+                guard.backup_exists,
+                guard.backup_size_bytes,
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// v2.9 — confere o profile após o restore in-place.
+    fn smoke_verify_restore_in_place(&self) -> Result<(), String> {
+        let store = data::findings_store(&self.data_dir);
+        let list = store.list().map_err(|err| format!("list findings: {err}"))?;
+        if list.len() != 2
+            || list[0].id != "smoke-critico-old"
+            || data::level_name(list[0].level) != "CRITICO"
+        {
+            return Err(format!(
+                "restore in-place: achados errados: {:?}",
+                list.iter().map(|meta| meta.id.as_str()).collect::<Vec<_>>()
+            ));
+        }
+        let entries = self
+            .history
+            .as_ref()
+            .ok_or_else(|| "history store ausente após restore".to_string())?
+            .entries()
+            .map_err(|err| format!("history entries pós-restore: {err}"))?;
+        if entries.is_empty() {
+            return Err("restore in-place não recuperou histórico".to_string());
+        }
+        let settings = self.config.settings();
+        settings
+            .validate()
+            .map_err(|err| format!("config restaurada inválida: {err}"))?;
+        if (settings.data.history_days, settings.data.captures_days, settings.data.reports_days)
+            != (90, 30, 180)
+        {
+            return Err("restore in-place perdeu a configuração de retenção".to_string());
+        }
+        if !self.ai_messages.is_empty() || self.ai_history_loaded || self.ai_tool_prompt.is_some() {
+            return Err("restore in-place não limpo o estado em memória da IA".to_string());
+        }
+        let guard = self
+            .about_state
+            .lock()
+            .map_err(|_| "about_state envenenado".to_string())?;
+        if guard.findings_total != 2 || guard.findings_critico != 1 {
+            return Err(format!(
+                "resumo pós-restore errado: total={} critico={}",
+                guard.findings_total, guard.findings_critico
+            ));
+        }
+        if !guard.backup_exists {
+            return Err("backup deveria continuar existindo após restore".to_string());
+        }
+        Ok(())
+    }
+
+    /// v2.9 — confere o profile após o wipe manual confirmado.
+    fn smoke_verify_wipe(&self) -> Result<(), String> {
+        let summary = data::profile_summary(&self.data_dir);
+        if summary.findings_total != 0 {
+            return Err(format!(
+                "wipe manteve {} achados no vault",
+                summary.findings_total
+            ));
+        }
+        if !summary.backup_exists {
+            return Err("wipe removeu o backup criptografado".to_string());
+        }
+        let entries = self
+            .history
+            .as_ref()
+            .ok_or_else(|| "history store ausente após wipe".to_string())?
+            .entries()
+            .map_err(|err| format!("history entries pós-wipe: {err}"))?;
+        if !entries.is_empty() {
+            return Err(format!("wipe manteve {} entradas de histórico", entries.len()));
+        }
+        if data::permissions_path(&self.data_dir).exists() {
+            return Err("wipe manteve permissions.json".to_string());
+        }
+        if data::exports_dir(&self.data_dir).exists() {
+            return Err("wipe manteve exports/".to_string());
+        }
+        if data::captures_dir(&self.data_dir).exists() {
+            return Err("wipe manteve captures/".to_string());
+        }
+        if data::findings_store(&self.data_dir).list().map(|l| !l.is_empty()).unwrap_or(true) {
+            return Err("wipe manteve vault de achados".to_string());
+        }
+        let settings = self.config.settings();
+        settings
+            .validate()
+            .map_err(|err| format!("config pós-wipe inválida: {err}"))?;
+        if (settings.data.history_days, settings.data.captures_days, settings.data.reports_days)
+            != (90, 30, 180)
+        {
+            return Err(format!(
+                "config pós-wipe não voltou ao padrão: {:?}",
+                (settings.data.history_days, settings.data.captures_days, settings.data.reports_days)
+            ));
+        }
+        if self.ai_tool_prompt.is_some() || self.ai_history_loaded {
+            return Err("wipe não limpo estado da IA".to_string());
+        }
+        let guard = self
+            .about_state
+            .lock()
+            .map_err(|_| "about_state envenenado".to_string())?;
+        if guard.findings_total != 0 || guard.findings_critico != 0 {
+            return Err("AboutState manteve contagem de achados após wipe".to_string());
+        }
+        if guard.retention_history_days != 90 {
+            return Err("AboutState não recarregou retenção padrão após wipe".to_string());
+        }
+        Ok(())
     }
 
     /// Avança o roteiro do `--smoke` (ver `Smoke`). Sai com 0 no PASS, 1 no FAIL.
@@ -6269,27 +6916,169 @@ impl App {
                     if self.ai_tool_prompt.is_some() {
                         self.fail_smoke("toolPrompt não foi limpo ao final", 1);
                     }
-                    let (tab_url, tab_title, _) = self.active_tab_summary();
+                    let (tab_url, _, _) = self.active_tab_summary();
                     if tab_url != "oni://configuracoes" {
                         self.fail_smoke(
                             &format!("navigate não autorizado mudou a aba ativa: {tab_url:?}"),
                             1,
                         );
                     }
-                    let title = tab_title;
-                    println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer + ai/panel/provider/vault/dpapi/streaming/context/screenshot/tools/confirm (port={}, tabs={}, title={title:?}, status={:?})",
-                        self.proxy_port,
-                        self.tabs.len(),
-                        self.status
+                    self.set_smoke_phase(86);
+                    if let Err(reason) = self.smoke_seed_data_fixtures(now_ms()) {
+                        self.fail_smoke(&reason, 1);
+                    }
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"setRetention","historyDays":90,"capturesDays":30,"reportsDays":180}"#,
                     );
-                    std::process::exit(0);
                 } else if since >= Duration::from_secs(15) {
                     self.fail_smoke(
                         &format!(
                             "tool calling não concluiu: busy={} last={last:?} prompt={:?} error={:?}",
                             self.ai_busy, self.ai_tool_prompt, self.ai_error
                         ),
+                        1,
+                    );
+                }
+            }
+            86 => {
+                // v2.9: retenção prefixada — Normal antigo some, recente fica,
+                // CRITICO nunca é apagado por retenção.
+                let (status, ok) = self.smoke_data_status();
+                let text = status.as_deref().unwrap_or("");
+                let done = text.starts_with("Retenção aplicada");
+                let failed = text.starts_with("Retenção inválida")
+                    || text.starts_with("Falha ao salvar configuração")
+                    || text.starts_with("Falha ao aplicar retenção");
+                if done || failed {
+                    if let Err(reason) = self.smoke_verify_retention() {
+                        self.fail_smoke(&reason, 1);
+                    }
+                    self.set_smoke_phase(87);
+                    self.post_from_tab(r#"{"type":"internal","action":"exportReports"}"#);
+                } else if since >= Duration::from_secs(20) {
+                    self.fail_smoke(
+                        &format!("retenção não concluiu via IPC: status={status:?} ok={ok:?}"),
+                        1,
+                    );
+                }
+            }
+            87 => {
+                // v2.9: exportação JSON+HTML com rótulo/severidade e destaque CRITICO.
+                let (status, ok) = self.smoke_data_status();
+                let text = status.as_deref().unwrap_or("");
+                let done = text.starts_with("Relatórios exportados");
+                let failed = text.starts_with("Falha ao exportar relatórios");
+                if done || failed {
+                    if let Err(reason) = self.smoke_check_exports() {
+                        self.fail_smoke(&reason, 1);
+                    }
+                    self.set_smoke_phase(88);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"createBackup","password":"senha-oni-v2.9"}"#,
+                    );
+                } else if since >= Duration::from_secs(20) {
+                    self.fail_smoke(
+                        &format!("exportação não concluiu via IPC: status={status:?} ok={ok:?}"),
+                        1,
+                    );
+                }
+            }
+            88 => {
+                // v2.9: backup criptografado + restauração em outra instalação.
+                let (status, ok) = self.smoke_data_status();
+                let text = status.as_deref().unwrap_or("");
+                let done = text.starts_with("Backup criptografado criado");
+                let failed = text.starts_with("Falha ao criar backup");
+                if done || failed {
+                    let bytes = match self.smoke_verify_backup_file() {
+                        Ok(bytes) => bytes,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    if let Err(reason) = self.smoke_check_portable_restore(&bytes) {
+                        self.fail_smoke(&reason, 1);
+                    }
+                    self.set_smoke_phase(89);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"restoreBackup","password":"senha-errada-123"}"#,
+                    );
+                } else if since >= Duration::from_secs(30) {
+                    self.fail_smoke(
+                        &format!("backup não concluiu via IPC: status={status:?} ok={ok:?}"),
+                        1,
+                    );
+                }
+            }
+            89 => {
+                // v2.9: senha errada rejeitada; depois limpa achados e restaura de verdade.
+                let (status, ok) = self.smoke_data_status();
+                let rejected = ok == Some(false)
+                    && status
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Senha incorreta"));
+                if rejected {
+                    let store = data::findings_store(&self.data_dir);
+                    if store.list().map(|list| list.len()).unwrap_or(0) != 2 {
+                        self.fail_smoke("senha errada alterou os achados do perfil", 1);
+                    }
+                    let findings_dir = data::vault_dir(&self.data_dir).join("findings");
+                    if let Err(err) = std::fs::remove_dir_all(&findings_dir) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            self.fail_smoke(&format!("preparar restore in-place: {err}"), 1);
+                        }
+                    }
+                    self.set_smoke_phase(90);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"restoreBackup","password":"senha-oni-v2.9"}"#,
+                    );
+                } else if since >= Duration::from_secs(20) {
+                    self.fail_smoke(
+                        &format!(
+                            "restore com senha errada não reportou erro: status={status:?} ok={ok:?}"
+                        ),
+                        1,
+                    );
+                }
+            }
+            90 => {
+                // v2.9: restore in-place via IPC recarrega config/histórico/achados.
+                let (status, ok) = self.smoke_data_status();
+                let text = status.as_deref().unwrap_or("");
+                let done = text.starts_with("Backup restaurado");
+                let failed = text.starts_with("Falha ao restaurar backup");
+                if done || failed {
+                    if let Err(reason) = self.smoke_verify_restore_in_place() {
+                        self.fail_smoke(&format!("{reason} (status={status:?} ok={ok:?})"), 1);
+                    }
+                    self.set_smoke_phase(91);
+                    self.post_from_tab(r#"{"type":"internal","action":"wipeData","confirm":true}"#);
+                } else if since >= Duration::from_secs(20) {
+                    self.fail_smoke(
+                        &format!("restore in-place não concluiu via IPC: status={status:?} ok={ok:?}"),
+                        1,
+                    );
+                }
+            }
+            91 => {
+                // v2.9: wipe manual confirmado remove perfil/vault e preserva backup.
+                let (status, ok) = self.smoke_data_status();
+                let text = status.as_deref().unwrap_or("");
+                let done = text.starts_with("Wipe concluído");
+                let failed = text.starts_with("Falha no wipe");
+                if done || failed {
+                    if let Err(reason) = self.smoke_verify_wipe() {
+                        self.fail_smoke(&reason, 1);
+                    }
+                    let (tab_url, tab_title, _) = self.active_tab_summary();
+                    println!(
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer + ai/panel/provider/vault/dpapi/streaming/context/screenshot/tools/confirm + data/retention/export/backup-restore/wipe (port={}, tabs={}, active={tab_url:?}, title={tab_title:?}, status={:?})",
+                        self.proxy_port,
+                        self.tabs.len(),
+                        self.status
+                    );
+                    std::process::exit(0);
+                } else if since >= Duration::from_secs(30) {
+                    self.fail_smoke(
+                        &format!("wipe não concluiu via IPC: status={status:?} ok={ok:?}"),
                         1,
                     );
                 }
@@ -6519,6 +7308,15 @@ mod tests {
             adblock_update_status: None,
             adblock_update_ok: None,
             adblock_last_error: None,
+            retention_history_days: 90,
+            retention_captures_days: 30,
+            retention_reports_days: 180,
+            findings_total: 0,
+            findings_critico: 0,
+            backup_exists: false,
+            backup_size_bytes: 0,
+            data_status: None,
+            data_ok: None,
         }));
         let response = internal_protocol_response("http://oni.version", &state);
         assert_eq!(response.status(), 200);
@@ -6714,6 +7512,15 @@ mod tests {
             adblock_update_status: None,
             adblock_update_ok: None,
             adblock_last_error: None,
+            retention_history_days: 90,
+            retention_captures_days: 30,
+            retention_reports_days: 180,
+            findings_total: 0,
+            findings_critico: 0,
+            backup_exists: false,
+            backup_size_bytes: 0,
+            data_status: None,
+            data_ok: None,
         };
         let data = state.to_data();
         assert_eq!(data.permissions.len(), 1);
