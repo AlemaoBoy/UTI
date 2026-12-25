@@ -33,6 +33,11 @@ Navegador desktop focado em privacidade e anonimato via Tor, com análise de sit
 - `.onion` v3 abre com DNS remoto e circuito isolado; processos fora do netd não têm socket externo.
 - Suíte de leak tests (DNS, WebRTC, QUIC, DoH, preconnect) verde em CI.
 
+> **Nota v2 (laboratório):** na v2 o Arti sobe **sob demanda** — só quando o usuário
+> confirma "Carregar motor Tor?" ao abrir um `.onion` — com clearnet direto e um proxy
+> local do `oni-netd` decidindo a rota. O boot Tor-first fail-closed desta RF volta como
+> requisito na v3 (Gecko). Fluxo e riscos em `docs/roadmap-v2.md` §1; decisão **D-09**.
+
 ### RF-02 — Leveza e desempenho
 
 **Escopo**
@@ -252,6 +257,8 @@ memória privada da árvore de processos (`Win32_Process` por `ParentProcessId`)
 
 ## 5. Roadmap de entrega (MVP)
 
+> Sequenciamento detalhado por prioridade (v2+): `docs/roadmap-v2.md`.
+
 1. **Spike de base:** Firefox ESR/Tor Browser + Arti; medir baseline; abrir `.onion`; carregar `.xpi`; provar captura via DevTools.
 2. **Núcleo privado:** Tor-only fail-closed; anti-tracking/hardening base; botão de auditoria manual (console/rede/DOM); scanner v1 + vault cifrado; RF-12.
 3. **Extras:** adblock nativo com listas; auditoria automática `.onion` com caps; sniffer/downloader mp4 e HLS.
@@ -269,8 +276,11 @@ memória privada da árvore de processos (`Win32_Process` por `ParentProcessId`)
 | D-06 | UI | chrome Gecko × UI própria | produto: chrome Gecko; protótipo v1: chrome próprio em HTML/CSS/JS sobre `wry` (WebView2) |
 | D-07 | Nome/domínio do produto | — | decidir antes do site |
 | D-08 | Retenção/backup | padrões e prazos | definir por tipo de dado |
+| D-09 | Motor Tor na v2 | subir no boot × sob demanda com prompt em `.onion` | Arti sob demanda + proxy local do `oni-netd` na v2; Tor-first fail-closed no boot na v3 (`docs/roadmap-v2.md` §1) |
+| D-10 | Adblock | uBO embutido (Gecko) × engine própria × híbrido | v2: engine própria na rede via proxy; v3: decidir uBO assinado × nativa cosmética |
 
 ## 7. Documentos relacionados
 
+- `docs/roadmap-v2.md` — prioridades, etapas, ideias salvas e roadmap v2+.
 - `docs/arquitetura.md` — arquitetura de referência.
 - `docs/site.md` — plano do site público do projeto.

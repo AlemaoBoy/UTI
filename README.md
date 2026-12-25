@@ -7,6 +7,7 @@ páginas e cofre de achados. Este repositório começa pelo **protótipo v1**
 Documentos de produto:
 
 - [`docs/requisitos.md`](docs/requisitos.md) — RF-01..RF-12, classificação `Normal` × `CRITICO`, orçamento de desempenho, roadmap, decisões em aberto.
+- [`docs/roadmap-v2.md`](docs/roadmap-v2.md) — prioridades das próximas etapas, etapas que faltam e ideias salvas (motor Tor sob demanda).
 - [`docs/arquitetura.md`](docs/arquitetura.md) — arquitetura de referência (Gecko + Arti 2.0).
 - [`docs/site.md`](docs/site.md) — plano do site público do projeto.
 
@@ -113,3 +114,4 @@ abas inativas, UI nativa e adblock na rede. O binário release fica em ~1 MB
 - Cópia de segurança do código em `backups/v1.0.0/` (sem `target/`).
 - Versões seguintes (v2+) trabalham em branch/pasta novos; **`v1/` e `backups/v1.0.0/`
   não devem ser editados**, para manter o backup intacto.
+- Planejamento da v2+ na branch `v2` (`docs/roadmap-v2.md`).

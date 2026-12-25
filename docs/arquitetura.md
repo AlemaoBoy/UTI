@@ -1,7 +1,7 @@
 # Arquitetura de referência — Navegador Tor-first (codinome `oni`)
 
 > Versão 0.1 — 2026-12-24  
-> Relacionado: `docs/requisitos.md`, `docs/site.md`.
+> Relacionado: `docs/requisitos.md`, `docs/roadmap-v2.md`, `docs/site.md`.
 
 ## 1. Resumo
 
@@ -94,3 +94,26 @@ docs/                      # requisitos, arquitetura, site
 - Fuzzing contínuo no validador `.onion`, parser SOCKS/config e regras do scanner.
 - Verus/Kani nas funções puras críticas (classificação de rota, validação de endereço, políticas).
 - Rattle fica fora do produto, apenas como P&D de um componente isolado (ver `docs/requisitos.md` §5).
+
+## 8. v2 — laboratório Tor sob demanda (WebView2)
+
+Teste funcional do núcleo Tor antes do Gecko (detalhes em `docs/roadmap-v2.md` §1).
+
+```text
+WebView2 (chrome + abas) ──proxy SOCKS5 local──► oni-netd (Rust)
+                                                   ├─ Tor desligado: clearnet direto; .onion recusado (sem DNS)
+                                                   └─ Tor ligado:    .onion via Arti; clearnet direto ou via Tor
+```
+
+- **Proxy sempre ligado:** o WebView2 só aceita proxy na criação do ambiente; todas as
+  webviews apontam para `socks5://127.0.0.1:<porta>` do `oni-netd` desde o início.
+  Trocar de rota é decisão do proxy, não recriação de aba.
+- **Arti sob demanda:** o prompt "Carregar motor Tor?" no chrome dispara o bootstrap do
+  Arti (embutido ou sidecar); o status (`desligado` / `conectando %` / `ligado` / `erro`)
+  vai para a UI. Sem Tor, `.onion` é recusado pelo proxy antes de qualquer resolução.
+- **Sem vazamento de `.onion`:** o hostname chega no pedido SOCKS5; o proxy decide pelo
+  sufixo `.onion` sem consultar o resolver do sistema.
+- **Anti-vazamento no WebView2:** `--disable-quic`, WebRTC restrito, sem prefetch em
+  background; leak tests em `check.torproject.org`.
+- **Limite conhecido:** WebView2 não é Tor Browser — clearnet direto não esconde IP e
+  não há anti-fingerprint. O produto final segue na v3 (Gecko + Arti fail-closed).
