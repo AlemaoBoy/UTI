@@ -1,0 +1,18 @@
+[package]
+name = "oni-vault"
+version = "0.1.0"
+edition = "2021"
+description = "Encrypted-at-rest vault, OS keystore sealing and findings store for the oni v2 browser"
+
+[dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

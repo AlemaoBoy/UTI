@@ -1,0 +1,12 @@
+[package]
+name = "oni-ai"
+version = "0.1.0"
+edition = "2021"
+description = "Native multi-provider AI adapter layer for the oni v2 browser (DeepSeek, OpenAI, Anthropic) with SSE streaming and tool calling."
+publish = false
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

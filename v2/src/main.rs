@@ -6,6 +6,7 @@
 //!   oni-v2.exe --smoke               verificação automatizada ponta a ponta
 //!   oni-v2.exe --data-dir <pasta>    usa um perfil de dados alternativo
 
+mod ai;
 mod app;
 mod ipc;
 mod permissions;

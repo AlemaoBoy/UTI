@@ -4,6 +4,71 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.7] — 2026-12-25 — IA nativa — núcleo
+
+### Adicionado
+- **Crate `oni-ai`** (novo): `trait AiProvider` com streaming SSE
+  (`ChatRequest`, `Message`, `StreamEvent::{TextDelta, ToolCall, Done}`) e
+  tool calling; adaptadores DeepSeek (protocolo compatível com OpenAI, URL
+  base configurável para endpoints locais), OpenAI GPT e Anthropic Claude;
+  `create_provider`, `ProviderKind` com catálogo de modelos, `PageContext`
+  com texto/seleção/logs de rede e console, `build_user_message` e
+  `is_onion_url`; validação de chave e URL base; erros com chave redigida.
+- **Configuração de IA** (`oni-config`): `AiSettings { provider, model,
+  base_urls }` com padrões `deepseek` / `deepseek-chat`, validação de
+  provedor (`deepseek`, `openai`, `anthropic`), modelo (até 128 caracteres,
+  sem controle) e URL base `http(s)://host[/path]` opcional (até 2048
+  caracteres, sem credenciais, query, fragmento ou espaços); nenhuma chave em
+  `config.json`.
+- **Cofre de IA** (`v2/src/ai.rs`, sobre `crates/oni-vault`): chaves de API e
+  histórico da conversa gravados cifrados em `<data_dir>/vault/vault.bin`
+  (Argon2id + XChaCha20-Poly1305), com a senha derivada da chave aleatória
+  selada pelo DPAPI do usuário no keystore do SO (`keystore.bin`). Abertura
+  preguiçosa, escrita atômica, `key_status` mascarado (`••••abcd`), remoção
+  de chave, histórico limitado a 100 itens e degradação sem pânico (aviso
+  legível) quando o cofre está indisponível.
+- **Painel lateral de IA** (`v2/ui/ai.html`): webview filho ancorado à
+  direita abaixo da barra do chrome, criado sob demanda, com CSP restritiva
+  (`default-src 'none'`, `connect-src 'none'`); seletor de provedor e modelo,
+  URL base personalizada, campo de chave com salvar/remover, status da
+  chave, conversa com streaming, botões "Enviar", "Enviar contexto atual para
+  a IA", cancelar, limpar histórico e fechar; aviso de `.onion` com
+  confirmação explícita ("Enviar mesmo assim"). Botão de alternância no
+  chrome (`#aiToggle`, `aria-pressed` sincronizado).
+- **Protocolo IPC da IA** (`v2/src/ipc.rs`): `AiRequest::{Ready, SetProvider,
+  SetModel, SetBaseUrl, SaveKey, ClearKey, Send, SendContext, ConfirmOnion,
+  CancelOnion, Cancel, ClearHistory, ClosePanel}` com validação estrita;
+  estado completo sem segredos (`AiStateView`, provedores, modelos,
+  `keySaved`/`keyMasked`, aviso de loja, aviso `.onion`, mensagens,
+  `streaming`) e scripts de streaming (`ai_delta_script`, `ai_done_script`,
+  `ai_error_script`).
+- **Contexto da aba ativa**: script injetado expõe URL, título, texto e
+  seleção (`AI_CONTEXT_JS`); `console.debug/info/log/warn/error` das páginas
+  são capturados e enviados como logs de console (mensagem limitada e
+  saneada); respostas HTTP observadas por `WebResourceResponseReceived` viram
+  logs de rede por aba (até 200 entradas, limpos ao navegar ou fechar a aba).
+- **Streaming nativo**: chamada HTTP em thread própria ao provedor ativo
+  (DeepSeek/OpenAI/Anthropic, endpoint padrão ou URL base configurada), com
+  deltas enviados ao painel por eventos da UI, cancelamento por geração,
+  finalização do histórico cifrado no vault, redação da chave em erros e
+  limite de tamanho exibido.
+- **`--smoke` estendido** (fases 66–80, offline): alterna o painel pelo
+  chrome, confere 3 provedores e o padrão `deepseek`/`deepseek-chat`, troca
+  para `openai`/`gpt-4.1`, valida persistência em `config.json`, aponta a URL
+  base para um servidor SSE falso local, salva a chave e confirma que
+  `vault.bin`, `keystore.bin` e `config.json` não contêm a chave em claro, que
+  o painel mostra `••••3456` sem vazar o segredo, exercita streaming real com
+  deltas, envio do contexto de `oni://configuracoes`, histórico cifrado sem
+  texto em claro, limpeza de histórico, remoção de chave, erro de envio sem
+  chave e fechamento do painel com o botão do chrome restaurado.
+
+### Alterado
+- `v2/Cargo.toml` 2.7.0; dependências `oni-ai` e `oni-vault`.
+- `v2/src/main.rs`: módulo `ai`.
+- `v2/ui/chrome.html`: botão de IA, estilos e `window.__oni.setAiOpen`.
+- `crates/oni-config`: `AiSettings`, `AI_PROVIDERS`, `is_ai_provider` e
+  validação integrada a `Settings::validate()`.
+
 ## [v2.6] — 2026-12-25 — Configurações + anti-tracking base
 
 ### Adicionado

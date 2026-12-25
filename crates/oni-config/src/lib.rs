@@ -4,12 +4,19 @@
 //! escreve de forma atômica (`<path>.tmp` + rename) e preserva arquivos
 //! corrompidos ou de versões futuras em `<path>.bak`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Versão de schema gravada e entendida por este build.
 pub const SCHEMA_VERSION: u32 = 1;
+/// Identificadores aceitos de provedor de IA.
+pub const AI_PROVIDERS: [&str; 3] = ["deepseek", "openai", "anthropic"];
+/// Tamanho máximo do identificador de modelo.
+pub const MAX_AI_MODEL_CHARS: usize = 128;
+/// Tamanho máximo de uma URL base customizada de provedor.
+pub const MAX_AI_BASE_URL_CHARS: usize = 2048;
 
 /// Configurações raiz do oni.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23,6 +30,8 @@ pub struct Settings {
     pub privacy: PrivacySettings,
     /// Preferências do adblock de rede.
     pub adblock: AdblockSettings,
+    /// Preferências do núcleo de IA (RF-13). Nunca guarda chaves de API.
+    pub ai: AiSettings,
 }
 
 impl Default for Settings {
@@ -32,13 +41,14 @@ impl Default for Settings {
             tor: TorSettings::default(),
             privacy: PrivacySettings::default(),
             adblock: AdblockSettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
 
 impl Settings {
     /// Valida as regras de integridade das configurações.
-    /// Exige `schema_version == SCHEMA_VERSION`.
+    /// Exige `schema_version == SCHEMA_VERSION` e a seção `ai` bem formada.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ConfigError::Invalid(format!(
@@ -46,7 +56,7 @@ impl Settings {
                 self.schema_version
             )));
         }
-        Ok(())
+        self.ai.validate()
     }
 }
 
@@ -107,6 +117,110 @@ impl Default for AdblockSettings {
             allowlist: Vec::new(),
         }
     }
+}
+
+/// Preferências do núcleo de IA.
+///
+/// As chaves de API **não** moram aqui: ficam cifradas no vault/keystore
+/// (`<data_dir>/vault/`). Este bloco guarda apenas provedor/modelo ativos e
+/// URLs base customizadas (ex.: endpoint local compatível com OpenAI).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    /// Provedor ativo: `deepseek`, `openai` ou `anthropic`.
+    pub provider: String,
+    /// Modelo ativo dentro do provedor.
+    pub model: String,
+    /// URL base customizada por provedor; valor vazio usa o padrão do `oni-ai`.
+    pub base_urls: BTreeMap<String, String>,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            base_urls: BTreeMap::new(),
+        }
+    }
+}
+
+impl AiSettings {
+    /// Valida provedor, modelo e URLs base customizadas.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !is_ai_provider(&self.provider) {
+            return Err(ConfigError::Invalid(format!(
+                "ai.provider must be one of {AI_PROVIDERS:?}, got {:?}",
+                self.provider
+            )));
+        }
+        if self.model.is_empty()
+            || self.model.chars().count() > MAX_AI_MODEL_CHARS
+            || self.model.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Invalid(
+                "ai.model must be non-empty, at most 128 chars and free of control characters"
+                    .to_string(),
+            ));
+        }
+        for (provider, url) in &self.base_urls {
+            if !is_ai_provider(provider) {
+                return Err(ConfigError::Invalid(format!(
+                    "ai.base_urls has unknown provider {provider:?}"
+                )));
+            }
+            if !valid_ai_base_url(url) {
+                return Err(ConfigError::Invalid(format!(
+                    "ai.base_urls[{provider}] must be empty or an http(s) URL without credentials, query or fragment"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `true` quando `id` é um dos provedores de IA conhecidos.
+pub fn is_ai_provider(id: &str) -> bool {
+    AI_PROVIDERS.contains(&id)
+}
+
+/// URL base vazia (usa o padrão) ou `http(s)://host[/path]` sem credenciais,
+/// query, fragmento, espaços ou caracteres de controle.
+fn valid_ai_base_url(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    if raw.len() > MAX_AI_BASE_URL_CHARS
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains('\\')
+    {
+        return false;
+    }
+    let rest = if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &raw[8..]
+    } else if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &raw[7..]
+    } else {
+        return false;
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Host precisa ter algo além de porta vazia (`host:` é rejeitado).
+    let host = authority.split(':').next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('.')
 }
 
 /// Erros do store de configurações.

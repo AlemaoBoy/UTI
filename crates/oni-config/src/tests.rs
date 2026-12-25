@@ -70,7 +70,148 @@ fn defaults_are_the_documented_values() {
     assert!(settings.privacy.trim_referrer);
     assert!(settings.adblock.enabled);
     assert!(settings.adblock.allowlist.is_empty());
+    assert_eq!(settings.ai.provider, "deepseek");
+    assert_eq!(settings.ai.model, "deepseek-chat");
+    assert!(settings.ai.base_urls.is_empty());
     settings.validate().unwrap();
+}
+
+#[test]
+fn ai_settings_roundtrip_and_legacy_defaults() {
+    let root = TempRoot::new("ai-roundtrip");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    store
+        .update(|s| {
+            s.ai.provider = "openai".to_string();
+            s.ai.model = "gpt-4.1".to_string();
+            s.ai
+                .base_urls
+                .insert("deepseek".to_string(), "http://127.0.0.1:11434/v1".to_string());
+        })
+        .unwrap();
+    let raw = read_json(&path);
+    assert_eq!(raw["ai"]["provider"], serde_json::json!("openai"));
+    assert_eq!(raw["ai"]["model"], serde_json::json!("gpt-4.1"));
+    assert_eq!(
+        raw["ai"]["base_urls"]["deepseek"],
+        serde_json::json!("http://127.0.0.1:11434/v1")
+    );
+    // Nenhuma chave de API entra no config.
+    assert!(raw["ai"].get("api_key").is_none());
+    assert!(raw["ai"].get("keys").is_none());
+
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings().ai.provider, "openai");
+    assert_eq!(reopened.settings().ai.model, "gpt-4.1");
+    assert_eq!(
+        reopened.settings().ai.base_urls.get("deepseek").map(String::as_str),
+        Some("http://127.0.0.1:11434/v1")
+    );
+
+    // Arquivo anterior à seção `ai`: defaults preenchem sem virar backup.
+    let legacy_path = root.path().join("legacy.json");
+    fs::write(
+        &legacy_path,
+        br#"{"schema_version": 1, "tor": {}, "privacy": {}, "adblock": {}}"#,
+    )
+    .unwrap();
+    let legacy = ConfigStore::open(legacy_path.clone()).unwrap();
+    assert_eq!(legacy.settings().ai, AiSettings::default());
+    assert!(!sibling(&legacy_path, ".bak").exists());
+}
+
+#[test]
+fn ai_settings_validation_rejects_bad_values_and_keeps_disk_intact() {
+    let valid_urls = [
+        "",
+        "https://api.example.com/v1",
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8080",
+        "HTTPS://Example.COM/base/",
+        "https://[::1]:8443/v1",
+    ];
+    for url in valid_urls {
+        let mut settings = Settings::default();
+        settings
+            .ai
+            .base_urls
+            .insert("deepseek".to_string(), url.to_string());
+        assert!(settings.validate().is_ok(), "url válida rejeitada: {url:?}");
+    }
+
+    let bad_urls = [
+        "http://",
+        "https://",
+        "ftp://example.com/v1",
+        "http://user:pass@example.com/v1",
+        "http://user@example.com/v1",
+        "https://example.com/v1?x=1",
+        "https://example.com/v1#frag",
+        " https://example.com/v1",
+        "https://example.com/v 1",
+        "https://example.com/v1\n",
+        "not a url",
+        "https://.example.com",
+        "https:///v1",
+    ];
+    for url in bad_urls {
+        let mut settings = Settings::default();
+        settings
+            .ai
+            .base_urls
+            .insert("deepseek".to_string(), url.to_string());
+        assert!(settings.validate().is_err(), "url inválida aceita: {url:?}");
+    }
+
+    let root = TempRoot::new("ai-invalid");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+    let disk_before = fs::read(&path).unwrap();
+
+    let bad_cases: [(&str, Box<dyn Fn(&mut Settings)>); 7] = [
+        ("provider", Box::new(|s| s.ai.provider = "mistral".to_string())),
+        ("empty-model", Box::new(|s| s.ai.model.clear())),
+        (
+            "long-model",
+            Box::new(|s| s.ai.model = "m".repeat(MAX_AI_MODEL_CHARS + 1)),
+        ),
+        (
+            "control-model",
+            Box::new(|s| s.ai.model = "gpt\n4".to_string()),
+        ),
+        (
+            "unknown-provider-url",
+            Box::new(|s| {
+                s.ai
+                    .base_urls
+                    .insert("mistral".to_string(), "https://example.com".to_string());
+            }),
+        ),
+        (
+            "bad-url",
+            Box::new(|s| {
+                s.ai
+                    .base_urls
+                    .insert("openai".to_string(), "ftp://example.com".to_string());
+            }),
+        ),
+        (
+            "userinfo-url",
+            Box::new(|s| {
+                s.ai
+                    .base_urls
+                    .insert("anthropic".to_string(), "https://a:b@example.com".to_string());
+            }),
+        ),
+    ];
+    for (name, mutate) in bad_cases {
+        let err = store.update(mutate).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{name}: got {err:?}");
+        assert_eq!(store.settings(), &Settings::default(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), disk_before, "{name}");
+    }
 }
 
 #[test]

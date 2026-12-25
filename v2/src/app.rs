@@ -4,6 +4,7 @@
 //! zoom, páginas de erro de navegação e permissões de site.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,30 +24,38 @@ use wry::{
 
 #[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    ICoreWebView2_2, COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
     COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 #[cfg(windows)]
 use webview2_com::{
     take_pwstr, NavigationCompletedEventHandler, PermissionRequestedEventHandler,
-    WebResourceRequestedEventHandler,
+    WebResourceRequestedEventHandler, WebResourceResponseReceivedEventHandler,
 };
 #[cfg(windows)]
-use windows_core::{BOOL, PCWSTR, PWSTR};
+use windows_core::{Interface, BOOL, PCWSTR, PWSTR};
 
 use oni_about::{
     AdblockBlockedView, AdblockHostRow, AdblockSourceRow, AdblockStatsView, Data as AboutData,
     DownloadRow, HistoryRow, PermissionRow, TorStateView,
+};
+use oni_ai::{
+    build_user_message, create_provider, is_onion_url as ai_is_onion_url, ChatRequest, LogEntry,
+    LogLevel, Message, PageContext, ProviderConfig, ProviderKind, StreamEvent,
 };
 use oni_config::{ConfigStore, Settings};
 use oni_netd::{ListsUpdateReport, Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
 use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDecision};
 use oni_store::HistoryStore;
 
+use crate::ai::{AiMessage as StoredAiMessage, AiStore};
 use crate::ipc::{
-    self, ChromeRequest, ContentAction, DialogRequest, InternalRequest, TabView, TorView,
-    MAX_CHROME_IPC_BYTES, MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
+    self, ai_delta_script, ai_done_script, ai_error_script, ai_state_script, parse_ai_request,
+    parse_console_log, set_ai_open_script, AiMessageView, AiModelView, AiOnionWarningView,
+    AiProviderView, AiRequest, AiStateView, ChromeRequest, ContentAction,
+    DialogRequest, InternalRequest, TabView, TorView, MAX_AI_IPC_BYTES, MAX_CHROME_IPC_BYTES,
+    MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
 };
 use crate::permissions::{normalize_host, PermissionStore};
 
@@ -60,6 +69,22 @@ pub const START_URL: &str = "oni://start";
 pub const SEARCH_ENDPOINT: &str = "https://duckduckgo.com/";
 /// Máximo de entradas de histórico injetadas nas páginas internas.
 const ABOUT_HISTORY_CAP: usize = 200;
+/// Largura lógica do painel lateral de IA.
+pub const AI_PANEL_WIDTH: f64 = 420.0;
+/// Máximo de entradas de log (rede + console) guardadas por aba.
+const MAX_TAB_LOGS: usize = 200;
+/// Máximo de mensagens anteriores do histórico enviadas ao provedor.
+const MAX_AI_HISTORY_MESSAGES: usize = 40;
+/// Teto de caracteres de uma mensagem de erro de streaming exibida no painel.
+const MAX_AI_ERROR_DISPLAY_CHARS: usize = 4000;
+/// Instrução de sistema enviada ao provedor de IA.
+const AI_SYSTEM_PROMPT: &str = "Você é o assistente de IA integrado ao navegador oni. \
+Responda de forma objetiva em português do Brasil. Quando receber o contexto de uma página \
+(URL, título, texto, seleção, logs de rede/console), baseie a resposta apenas nesse contexto \
+e diga quando a informação não estiver nele. Nunca invente dados, nunca peça chaves de API \
+e nunca diga que executou ações no navegador.";
+/// Script avaliado na aba ativa para coletar URL, título, texto visível e seleção.
+const AI_CONTEXT_JS: &str = r#"JSON.stringify({url: String(location.href || ''), title: String(document.title || ''), text: document.body ? String(document.body.innerText || '') : '', selection: String((window.getSelection && window.getSelection()) || '')})"#;
 
 /// Status depois de cancelar o prompt do Tor.
 pub const STATUS_TOR_CANCELLED_ONION: &str = "Acesso .onion cancelado — motor Tor não carregado";
@@ -446,6 +471,54 @@ fn attach_tab_hooks(
     } {
         eprintln!("[oni] AddWebResourceRequestedFilter falhou: {err}");
     }
+
+    // Log de rede (RF-13): cada resposta recebida vira `UserEvent::NetLog`
+    // para o contexto da aba. Tudo é observado; nada é bloqueado aqui.
+    match core.cast::<ICoreWebView2_2>() {
+        Ok(core2) => {
+            let p_net = proxy.clone();
+            let net_handler = WebResourceResponseReceivedEventHandler::create(Box::new(
+                move |_sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(request) = (unsafe { args.Request() }) else {
+                        return Ok(());
+                    };
+                    let mut method_raw = PWSTR::null();
+                    let method = if unsafe { request.Method(&mut method_raw) }.is_ok() {
+                        take_pwstr(method_raw)
+                    } else {
+                        String::new()
+                    };
+                    let mut uri_raw = PWSTR::null();
+                    let uri = if unsafe { request.Uri(&mut uri_raw) }.is_ok() {
+                        take_pwstr(uri_raw)
+                    } else {
+                        String::new()
+                    };
+                    let mut status: i32 = 0;
+                    if let Ok(response) = unsafe { args.Response() } {
+                        let _ = unsafe { response.StatusCode(&mut status) };
+                    }
+                    let _ = p_net.send_event(UserEvent::NetLog {
+                        tab_id: id,
+                        method,
+                        uri,
+                        status,
+                    });
+                    Ok(())
+                },
+            ));
+            let mut net_token: i64 = 0;
+            if let Err(err) =
+                unsafe { core2.add_WebResourceResponseReceived(&net_handler, &mut net_token) }
+            {
+                eprintln!("[oni] add_WebResourceResponseReceived falhou: {err}");
+            }
+        }
+        Err(err) => eprintln!("[oni] ICoreWebView2_2 indisponível para log de rede: {err}"),
+    }
 }
 
 /// Instantâneo compartilhado entre o app e o handler do protocolo `oni`
@@ -680,6 +753,31 @@ pub fn dialog_ipc_source_ok(uri: &str) -> bool {
     chrome_ipc_source_ok(uri)
 }
 
+/// O painel de IA também é HTML embutido servido por `about:blank`.
+pub fn ai_ipc_source_ok(uri: &str) -> bool {
+    chrome_ipc_source_ok(uri)
+}
+
+/// Remove a chave de API de qualquer texto exibido no painel e limita o
+/// tamanho do erro. O `AiError` do `oni-ai` já redige a chave; isto é a
+/// segunda barreira (ex.: erro de configuração que ecoe a URL/chave).
+fn redact_key(message: &str, key: &str) -> String {
+    let trimmed = key.trim();
+    let mut out = if trimmed.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(trimmed, "••••")
+    };
+    if out.chars().count() > MAX_AI_ERROR_DISPLAY_CHARS {
+        out = out
+            .chars()
+            .take(MAX_AI_ERROR_DISPLAY_CHARS.saturating_sub(1))
+            .collect::<String>();
+        out.push('…');
+    }
+    out
+}
+
 /// O conteúdo só pode falar por IPC a partir de páginas http(s)/oni válidas.
 pub fn content_ipc_source_ok(uri: &str) -> bool {
     let trimmed = uri.trim();
@@ -739,6 +837,21 @@ pub enum UserEvent {
         filename: String,
         success: bool,
     },
+    /// Mensagem do painel lateral de IA (`{"type":"ai",...}`).
+    AiMsg(String),
+    /// Pedaço de texto recebido do provedor durante o streaming.
+    AiDelta { gen: u64, text: String },
+    /// Fim do streaming (motivo de término opcional).
+    AiDone { gen: u64, finish_reason: Option<String> },
+    /// Falha do streaming, já com a chave redigida.
+    AiError { gen: u64, message: String },
+    /// Resposta HTTP observada numa aba (log de rede para o contexto da IA).
+    NetLog {
+        tab_id: u64,
+        method: String,
+        uri: String,
+        status: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -785,6 +898,45 @@ const CONTENT_INIT_SCRIPT: &str = r#"
       }
     } catch (_) {}
   }
+
+  /* ---------- console da página (contexto da IA, v2.7) ---------- */
+  (function () {
+    try {
+      if (!window.console) return;
+      var cap = 300;
+      var levels = ['debug', 'info', 'log', 'warn', 'error'];
+      function flatten(args) {
+        var parts = [];
+        for (var i = 0; i < args.length; i++) {
+          var a = args[i];
+          var s;
+          try {
+            if (typeof a === 'string') s = a;
+            else if (a && typeof a === 'object' && typeof a.message === 'string') s = a.message;
+            else s = String(a);
+          } catch (_) { s = '[objeto]'; }
+          parts.push(s);
+        }
+        var joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+        if (joined.length > cap) joined = joined.slice(0, cap - 1) + '\u2026';
+        return joined;
+      }
+      function wrap(name, level) {
+        var orig = window.console[name];
+        if (typeof orig !== 'function') return;
+        window.console[name] = function () {
+          try {
+            var msg = flatten(arguments);
+            if (msg) post({ type: 'log', source: 'console', level: level, message: msg });
+          } catch (_) {}
+          return orig.apply(this, arguments);
+        };
+      }
+      for (var i = 0; i < levels.length; i++) {
+        wrap(levels[i], levels[i] === 'log' ? 'info' : levels[i]);
+      }
+    } catch (_) {}
+  })();
 
   /* ---------- achar na página ---------- */
   var findHost = null, findShadow = null, findBar = null, findInput = null, findCount = null;
@@ -1036,6 +1188,19 @@ struct Tab {
     webview: WebView,
 }
 
+/// Contexto de aba `.onion` que só sai depois de confirmação explícita do
+/// usuário no painel ("Enviar mesmo assim"). Guarda o retrato da aba no
+/// momento em que o aviso apareceu, não o que estiver ativo depois.
+struct PendingOnionSend {
+    url: String,
+    with_context: bool,
+    prompt: String,
+    context: PageContext,
+}
+
+/// Erro exibido quando falta chave de API para o provedor ativo.
+const AI_ERR_NO_KEY: &str = "Salve a chave de API do provedor no cofre antes de enviar.";
+
 /// Roteiro do modo `--smoke`: chrome IPC -> example.com carrega -> nova aba ->
 /// fecha aba -> URL `javascript:` bloqueada pela policy -> `.onion` abre o
 /// prompt do Tor -> cancelar não navega -> carregar mostra progresso -> cancelar
@@ -1076,6 +1241,94 @@ impl Smoke {
             saw_error_load: false,
             last_eval: None,
         }
+    }
+}
+
+/// Servidor SSE falso em `127.0.0.1` usado só pelo `--smoke` para exercitar o
+/// streaming do painel de IA (OpenAI/DeepSeek compatível) sem sair da máquina.
+struct SmokeAiMock {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl SmokeAiMock {
+    fn start() -> Option<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let mut header_end = None;
+                    while header_end.is_none() && buf.len() < 128 * 1024 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                    }
+                    let Some(end) = header_end else {
+                        return;
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let content_length = header_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let body_start = end + 4;
+                    while buf.len() < body_start + content_length && buf.len() < 1024 * 1024 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body_end = (body_start + content_length).min(buf.len());
+                    let body =
+                        String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.push(body);
+                    }
+                    let response = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Cache-Control: no-cache\r\n",
+                        "Connection: close\r\n",
+                        "\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Ola\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" do oni\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        Some(Self { port, requests })
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    fn last_request(&self) -> Option<String> {
+        self.requests.lock().ok().and_then(|guard| guard.last().cloned())
     }
 }
 
@@ -1200,6 +1453,22 @@ pub struct App {
     downloads: Vec<DownloadRow>,
     downloads_dir: PathBuf,
     permissions: Arc<Mutex<PermissionStore>>,
+    ai_panel: Option<WebView>,
+    ai_open: bool,
+    ai_store: AiStore,
+    ai_messages: Vec<StoredAiMessage>,
+    ai_history_loaded: bool,
+    ai_busy: bool,
+    ai_gen: u64,
+    ai_cancel: Arc<AtomicBool>,
+    ai_stream_text: String,
+    ai_error: String,
+    ai_status: String,
+    ai_pending_onion: Option<PendingOnionSend>,
+    ai_pending_send: Option<(String, bool)>,
+    ai_ready: bool,
+    ai_mock: Option<SmokeAiMock>,
+    tab_logs: HashMap<u64, VecDeque<LogEntry>>,
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -1369,6 +1638,12 @@ impl App {
             adblock_last_error: None,
         }));
 
+        let ai_mock = if smoke.is_some() {
+            SmokeAiMock::start()
+        } else {
+            None
+        };
+
         let mut app = Self {
             window,
             chrome,
@@ -1403,6 +1678,22 @@ impl App {
             downloads: Vec::new(),
             downloads_dir,
             permissions: Arc::new(Mutex::new(permissions_store)),
+            ai_panel: None,
+            ai_open: false,
+            ai_store: AiStore::new(data_dir.join("vault")),
+            ai_messages: Vec::new(),
+            ai_history_loaded: false,
+            ai_busy: false,
+            ai_gen: 0,
+            ai_cancel: Arc::new(AtomicBool::new(false)),
+            ai_stream_text: String::new(),
+            ai_error: String::new(),
+            ai_status: String::new(),
+            ai_pending_onion: None,
+            ai_pending_send: None,
+            ai_ready: false,
+            ai_mock,
+            tab_logs: HashMap::new(),
         };
         app.sync_about();
         app.open_tab(&start_url, true);
@@ -1423,6 +1714,17 @@ impl App {
         )
     }
 
+    /// O painel de IA fica ancorado à direita, abaixo da barra do chrome.
+    fn ai_panel_rect(&self) -> Rect {
+        let width = AI_PANEL_WIDTH.min(self.width);
+        rect(
+            (self.width - width).max(0.0),
+            CHROME_HEIGHT,
+            width,
+            (self.height - CHROME_HEIGHT).max(1.0),
+        )
+    }
+
     pub fn on_resized(&mut self) {
         let scale = self.window.scale_factor();
         let logical = self.window.inner_size().to_logical::<f64>(scale);
@@ -1436,6 +1738,9 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             let _ = dialog.set_bounds(self.content_rect());
+        }
+        if let Some(panel) = &self.ai_panel {
+            let _ = panel.set_bounds(self.ai_panel_rect());
         }
     }
 
@@ -1537,6 +1842,82 @@ impl App {
         }
         if let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) {
             let _ = tab.webview.focus();
+        }
+    }
+
+    // ------------------------------------------------------------ painel IA
+
+    /// Cria o webview do painel lateral de IA na primeira necessidade.
+    /// HTML embutido com CSP restritiva; o IPC do painel só fala com o host.
+    fn ensure_ai_panel(&mut self) -> bool {
+        if self.ai_panel.is_some() {
+            return true;
+        }
+        let proxy = self.proxy.clone();
+        let args = browser_args(self.proxy_port, self.config.settings());
+        let bounds = self.ai_panel_rect();
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_html(include_str!("../ui/ai.html"))
+            .with_visible(false)
+            .with_additional_browser_args(args)
+            .with_permission_handler(|kind| permission_response(true, kind))
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+            .with_devtools(cfg!(debug_assertions))
+            .with_ipc_handler(move |req: Request<String>| {
+                let source = req.uri().to_string();
+                if req.body().len() <= MAX_AI_IPC_BYTES && ai_ipc_source_ok(&source) {
+                    let _ = proxy.send_event(UserEvent::AiMsg(req.body().clone()));
+                } else {
+                    eprintln!("[oni] ipc da IA rejeitado (origem {source} ou tamanho)");
+                }
+            })
+            .with_bounds(bounds);
+        match builder.build_as_child(&self.window) {
+            Ok(webview) => {
+                self.ai_panel = Some(webview);
+                true
+            }
+            Err(err) => {
+                eprintln!("[oni] falha ao criar o painel de IA: {err}");
+                false
+            }
+        }
+    }
+
+    fn open_ai_panel(&mut self) {
+        if !self.ensure_ai_panel() {
+            self.ai_error = "Não foi possível abrir o painel de IA.".to_string();
+            self.push_state();
+            return;
+        }
+        self.ai_open = true;
+        if let Some(panel) = &self.ai_panel {
+            let _ = panel.set_bounds(self.ai_panel_rect());
+            let _ = panel.set_visible(true);
+            let _ = panel.focus();
+        }
+        let _ = self.chrome.evaluate_script(&set_ai_open_script(true));
+        self.push_ai_state();
+        self.push_state();
+    }
+
+    fn close_ai_panel(&mut self) {
+        self.ai_open = false;
+        if let Some(panel) = &self.ai_panel {
+            let _ = panel.set_visible(false);
+        }
+        let _ = self.chrome.evaluate_script(&set_ai_open_script(false));
+        if let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) {
+            let _ = tab.webview.focus();
+        }
+        self.push_state();
+    }
+
+    fn toggle_ai_panel(&mut self) {
+        if self.ai_open {
+            self.close_ai_panel();
+        } else {
+            self.open_ai_panel();
         }
     }
 
@@ -1953,6 +2334,7 @@ impl App {
         let was_active = Some(id) == self.active;
         let removed = self.tabs.remove(pos);
         drop(removed);
+        self.tab_logs.remove(&id);
 
         if self.tabs.is_empty() {
             self.active = None;
@@ -2156,6 +2538,7 @@ impl App {
             ChromeRequest::ZoomIn => self.apply_zoom(Some(1)),
             ChromeRequest::ZoomOut => self.apply_zoom(Some(-1)),
             ChromeRequest::ZoomReset => self.apply_zoom(None),
+            ChromeRequest::AiTogglePanel => self.toggle_ai_panel(),
         }
     }
 
@@ -2195,6 +2578,511 @@ impl App {
                 self.push_state();
             }
         }
+    }
+
+    // ------------------------------------------------------------- IA (v2.7)
+
+    fn ai_provider_kind(id: &str) -> ProviderKind {
+        match id {
+            "openai" => ProviderKind::OpenAi,
+            "anthropic" => ProviderKind::Anthropic,
+            _ => ProviderKind::DeepSeek,
+        }
+    }
+
+    fn push_tab_log(&mut self, tab_id: u64, entry: LogEntry) {
+        let queue = self.tab_logs.entry(tab_id).or_default();
+        while queue.len() >= MAX_TAB_LOGS {
+            queue.pop_front();
+        }
+        queue.push_back(entry);
+    }
+
+    /// Chave do provedor ativo, se o cofre abrir e houver uma salva.
+    fn ai_active_key(&mut self) -> Option<String> {
+        let provider = self.config.settings().ai.provider.clone();
+        match self.ai_store.key(&provider) {
+            Ok(key) => key,
+            Err(_) => None,
+        }
+    }
+
+    /// Monta e entrega o estado completo (sem segredos) ao painel de IA.
+    fn push_ai_state(&mut self) {
+        let settings = self.config.settings().ai.clone();
+        let mut providers = Vec::new();
+        for kind in [
+            ProviderKind::DeepSeek,
+            ProviderKind::OpenAi,
+            ProviderKind::Anthropic,
+        ] {
+            let id = kind.id().to_string();
+            let status = self.ai_store.key_status(&id);
+            let models = kind
+                .models()
+                .iter()
+                .map(|model| AiModelView {
+                    id: model.id.to_string(),
+                    label: model.label.to_string(),
+                    vision: model.vision,
+                })
+                .collect();
+            providers.push(AiProviderView {
+                id,
+                label: kind.label().to_string(),
+                default_base_url: kind.default_base_url().to_string(),
+                models,
+                key_saved: status.saved,
+                key_masked: status.masked,
+            });
+        }
+        let base_url = settings
+            .base_urls
+            .get(&settings.provider)
+            .cloned()
+            .unwrap_or_default();
+        let onion_warning = self.ai_pending_onion.as_ref().map(|pending| {
+            AiOnionWarningView {
+                url: pending.url.clone(),
+                with_context: pending.with_context,
+            }
+        });
+        let messages = self
+            .ai_messages
+            .iter()
+            .map(|message| AiMessageView {
+                role: message.role.clone(),
+                content: message.content.clone(),
+            })
+            .collect();
+        let state = AiStateView {
+            providers,
+            provider: settings.provider.clone(),
+            model: settings.model.clone(),
+            base_url,
+            busy: self.ai_busy,
+            status: self.ai_status.clone(),
+            error: self.ai_error.clone(),
+            store_warning: self.ai_store.warning().unwrap_or("").to_string(),
+            onion_warning,
+            messages,
+            streaming: self.ai_stream_text.clone(),
+        };
+        if let Some(panel) = &self.ai_panel {
+            if let Err(err) = panel.evaluate_script(&ai_state_script(&state)) {
+                eprintln!("[oni] falha ao atualizar o painel de IA: {err}");
+            }
+        }
+    }
+
+    fn handle_ai_message(&mut self, body: &str) {
+        let Some(request) = parse_ai_request(body) else {
+            return;
+        };
+        match request {
+            AiRequest::Ready => {
+                if !self.ai_history_loaded && !self.ai_busy {
+                    self.ai_messages = self.ai_store.load_history();
+                    self.ai_history_loaded = true;
+                }
+                self.ai_ready = true;
+                self.push_ai_state();
+            }
+            AiRequest::SetProvider(provider) => {
+                if self.ai_busy {
+                    return;
+                }
+                let kind = Self::ai_provider_kind(&provider);
+                let current_model = self.config.settings().ai.model.clone();
+                let keep = kind.models().iter().any(|m| m.id == current_model);
+                let next_model = if keep {
+                    current_model
+                } else {
+                    kind.models()
+                        .first()
+                        .map(|m| m.id.to_string())
+                        .unwrap_or_default()
+                };
+                match self.config.update(|settings| {
+                    settings.ai.provider = provider.clone();
+                    settings.ai.model = next_model.clone();
+                }) {
+                    Ok(()) => {
+                        self.ai_error.clear();
+                    }
+                    Err(err) => {
+                        self.ai_error = format!("Falha ao salvar provedor: {err}");
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::SetModel(model) => {
+                if self.ai_busy {
+                    return;
+                }
+                match self.config.update(|settings| {
+                    settings.ai.model = model.clone();
+                }) {
+                    Ok(()) => {
+                        self.ai_error.clear();
+                    }
+                    Err(err) => {
+                        self.ai_error = format!("Modelo inválido: {err}");
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::SetBaseUrl(url) => {
+                if self.ai_busy {
+                    return;
+                }
+                let provider = self.config.settings().ai.provider.clone();
+                let trimmed = url.trim().to_string();
+                let next_url = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                let result = self.config.update(|settings| match &next_url {
+                    Some(value) => {
+                        settings
+                            .ai
+                            .base_urls
+                            .insert(provider.clone(), value.clone());
+                    }
+                    None => {
+                        settings.ai.base_urls.remove(&provider);
+                    }
+                });
+                match result {
+                    Ok(()) => {
+                        self.ai_error.clear();
+                        self.ai_status = match &next_url {
+                            Some(_) => "URL base personalizada salva.".to_string(),
+                            None => "URL base padrão do provedor restaurada.".to_string(),
+                        };
+                    }
+                    Err(err) => {
+                        self.ai_status.clear();
+                        self.ai_error = format!("URL base inválida: {err}");
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::SaveKey(key) => {
+                let provider = self.config.settings().ai.provider.clone();
+                match self.ai_store.set_key(&provider, &key) {
+                    Ok(()) => {
+                        self.ai_error.clear();
+                        self.ai_status = "Chave salva no cofre cifrado.".to_string();
+                    }
+                    Err(err) => {
+                        self.ai_status.clear();
+                        self.ai_error = redact_key(&err, &key);
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::ClearKey => {
+                let provider = self.config.settings().ai.provider.clone();
+                match self.ai_store.clear_key(&provider) {
+                    Ok(_) => {
+                        self.ai_error.clear();
+                        self.ai_status = "Chave removida do cofre.".to_string();
+                    }
+                    Err(err) => {
+                        self.ai_status.clear();
+                        self.ai_error = err;
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::Send {
+                prompt,
+                with_context,
+            } => {
+                if self.ai_busy {
+                    return;
+                }
+                self.ai_pending_onion = None;
+                if with_context {
+                    self.begin_ai_context_send(prompt);
+                } else {
+                    self.ai_status.clear();
+                    self.start_ai_stream(prompt, None);
+                }
+            }
+            AiRequest::SendContext { prompt } => {
+                if self.ai_busy {
+                    return;
+                }
+                self.ai_pending_onion = None;
+                self.begin_ai_context_send(prompt);
+            }
+            AiRequest::ConfirmOnion => {
+                if self.ai_busy {
+                    return;
+                }
+                let Some(pending) = self.ai_pending_onion.take() else {
+                    return;
+                };
+                self.start_ai_stream(pending.prompt, Some(pending.context));
+            }
+            AiRequest::CancelOnion => {
+                if let Some(pending) = self.ai_pending_onion.take() {
+                    self.ai_status = format!("Envio do contexto de {} cancelado.", pending.url);
+                }
+                self.push_ai_state();
+            }
+            AiRequest::Cancel => {
+                if !self.ai_busy {
+                    return;
+                }
+                self.ai_cancel.store(true, Ordering::Relaxed);
+                self.ai_gen = self.ai_gen.wrapping_add(1);
+                let partial = self.ai_stream_text.trim().to_string();
+                self.ai_busy = false;
+                self.ai_stream_text.clear();
+                if !partial.is_empty() {
+                    self.ai_messages.push(StoredAiMessage::assistant(partial));
+                    if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
+                        self.ai_error = err;
+                    }
+                }
+                self.ai_status = "Envio cancelado.".to_string();
+                self.push_ai_state();
+            }
+            AiRequest::ClearHistory => {
+                if self.ai_busy {
+                    return;
+                }
+                self.ai_messages.clear();
+                match self.ai_store.clear_history() {
+                    Ok(()) => {
+                        self.ai_error.clear();
+                        self.ai_status = "Histórico local limpo.".to_string();
+                    }
+                    Err(err) => {
+                        self.ai_status.clear();
+                        self.ai_error = err;
+                    }
+                }
+                self.push_ai_state();
+            }
+            AiRequest::ClosePanel => self.close_ai_panel(),
+        }
+    }
+
+    /// Prepara o envio com contexto: exige chave salva e pede o retrato da
+    /// aba ativa ao webview de conteúdo (`Eval { tag: "ai-context" }`).
+    fn begin_ai_context_send(&mut self, prompt: String) {
+        if self.ai_active_key().is_none() {
+            self.ai_status.clear();
+            self.ai_error = AI_ERR_NO_KEY.to_string();
+            self.push_ai_state();
+            return;
+        }
+        self.ai_error.clear();
+        self.ai_status = "Coletando contexto da aba…".to_string();
+        self.ai_pending_send = Some((prompt, true));
+        self.push_ai_state();
+        self.eval_tab("ai-context", AI_CONTEXT_JS);
+    }
+
+    /// Chegou o retrato da aba ativa para o envio com contexto. Se a aba for
+    /// `.onion`, nada é enviado: o painel mostra o aviso e espera confirmação.
+    fn handle_ai_context_eval(&mut self, raw: &str) {
+        let Some((prompt, with_context)) = self.ai_pending_send.take() else {
+            return;
+        };
+        let parsed = eval_json(raw).ok();
+        let (url, title, text, selection) = match parsed.as_ref() {
+            Some(value) => (
+                value
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                value
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                value
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                value
+                    .get("selection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            None => {
+                let (tab_url, tab_title, _) = self.active_tab_summary();
+                (tab_url, tab_title, String::new(), String::new())
+            }
+        };
+        // O wry serve páginas internas como `http://oni.<pagina>/`; o contexto
+        // enviado à IA usa a URL lógica `oni://...` da aba ativa.
+        let (tab_url, tab_title, _) = self.active_tab_summary();
+        let (url, title) = if tab_url.starts_with("oni://") {
+            (
+                tab_url,
+                if title.is_empty() { tab_title } else { title },
+            )
+        } else {
+            (url, title)
+        };
+        let logs: Vec<LogEntry> = self
+            .active
+            .and_then(|id| self.tab_logs.get(&id))
+            .map(|queue| queue.iter().cloned().collect())
+            .unwrap_or_default();
+        let selection = if selection.trim().is_empty() {
+            None
+        } else {
+            Some(selection)
+        };
+        let context = PageContext {
+            url,
+            title,
+            text,
+            selection,
+            logs,
+            screenshot_base64: None,
+        };
+        if ai_is_onion_url(&context.url) {
+            let url = context.url.clone();
+            self.ai_pending_onion = Some(PendingOnionSend {
+                url,
+                with_context,
+                prompt,
+                context,
+            });
+            self.ai_status = "Aguardando confirmação para enviar contexto .onion.".to_string();
+            self.push_ai_state();
+            return;
+        }
+        self.start_ai_stream(prompt, Some(context));
+    }
+
+    /// Abre a thread de streaming para o provedor ativo. `context` presente =
+    /// mensagem com o contexto da página (texto, seleção e logs).
+    fn start_ai_stream(&mut self, prompt: String, context: Option<PageContext>) {
+        let settings = self.config.settings().ai.clone();
+        let provider_id = settings.provider.clone();
+        let model = settings.model.clone();
+        let base_url = settings
+            .base_urls
+            .get(&provider_id)
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let key = match self.ai_store.key(&provider_id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                self.ai_status.clear();
+                self.ai_error = AI_ERR_NO_KEY.to_string();
+                self.push_ai_state();
+                return;
+            }
+            Err(err) => {
+                self.ai_status.clear();
+                self.ai_error = err;
+                self.push_ai_state();
+                return;
+            }
+        };
+        let kind = Self::ai_provider_kind(&provider_id);
+        let mut provider_config = ProviderConfig::new(kind, key.clone());
+        if !base_url.is_empty() {
+            provider_config = provider_config.with_base_url(base_url);
+        }
+        let provider = match create_provider(&provider_config) {
+            Ok(provider) => provider,
+            Err(err) => {
+                self.ai_status.clear();
+                self.ai_error = redact_key(
+                    &format!("Falha ao configurar o provedor: {err}"),
+                    &key,
+                );
+                self.push_ai_state();
+                return;
+            }
+        };
+
+        let mut messages: Vec<Message> = vec![Message::system(AI_SYSTEM_PROMPT)];
+        let history_start = self
+            .ai_messages
+            .len()
+            .saturating_sub(MAX_AI_HISTORY_MESSAGES);
+        for stored in &self.ai_messages[history_start..] {
+            if stored.role == "assistant" {
+                messages.push(Message::assistant(stored.content.clone()));
+            } else {
+                messages.push(Message::user(stored.content.clone()));
+            }
+        }
+        messages.push(match &context {
+            Some(ctx) => build_user_message(&prompt, ctx),
+            None => Message::user(prompt.clone()),
+        });
+        let request = ChatRequest::new(model, messages);
+
+        let shown = if prompt.trim().is_empty() {
+            "[contexto da aba enviado]".to_string()
+        } else {
+            prompt
+        };
+        self.ai_messages.push(StoredAiMessage::user(shown));
+        if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
+            self.ai_error = err;
+        }
+
+        self.ai_gen = self.ai_gen.wrapping_add(1);
+        let generation = self.ai_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel = cancel.clone();
+        self.ai_busy = true;
+        self.ai_stream_text.clear();
+        self.ai_error.clear();
+        self.ai_status = "Enviando…".to_string();
+        self.push_ai_state();
+
+        let proxy = self.proxy.clone();
+        let secret = key.clone();
+        std::thread::spawn(move || {
+            let result = provider.chat_stream(request, &mut |event| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match event {
+                    StreamEvent::TextDelta(delta) => {
+                        let _ = proxy.send_event(UserEvent::AiDelta {
+                            gen: generation,
+                            text: delta,
+                        });
+                    }
+                    StreamEvent::Done { finish_reason, .. } => {
+                        let _ = proxy.send_event(UserEvent::AiDone {
+                            gen: generation,
+                            finish_reason,
+                        });
+                    }
+                    // v2.7 não executa ferramentas nativas; v2.8 liga o tool calling.
+                    StreamEvent::ToolCall(_) => {}
+                }
+            });
+            if let Err(err) = result {
+                let _ = proxy.send_event(UserEvent::AiError {
+                    gen: generation,
+                    message: redact_key(&err.to_string(), &secret),
+                });
+            }
+        });
     }
 
     /// Ações vindas das páginas internas (`oni://...`). Só chegam quando a aba
@@ -2438,6 +3326,9 @@ impl App {
             LoadPhase::Started => {
                 tab.loading = true;
                 tab.title.clear();
+                // Logs de rede/console são do documento atual: nova navegação
+                // começa com a janela limpa para o contexto da IA.
+                self.tab_logs.remove(&tab_id);
                 // Páginas internas leem o snapshot no request do protocolo
                 // `oni`; sincroniza antes para refletir contadores atuais.
                 if tab_url.starts_with("oni://") {
@@ -2561,6 +3452,20 @@ impl App {
         match event {
             UserEvent::ChromeMsg(body) => self.handle_chrome_message(&body),
             UserEvent::ContentMsg { tab_id, body } => {
+                // Logs de console chegam de qualquer aba viva (o script injetado
+                // só existe em páginas de conteúdo); alimentam o contexto da IA.
+                if let Some(log) = parse_console_log(&body) {
+                    if self.tabs.iter().any(|t| t.id == tab_id) {
+                        let level = match log.level.as_str() {
+                            "debug" => LogLevel::Debug,
+                            "warn" => LogLevel::Warn,
+                            "error" => LogLevel::Error,
+                            _ => LogLevel::Info,
+                        };
+                        self.push_tab_log(tab_id, LogEntry::console(level, log.message));
+                    }
+                    return;
+                }
                 if Some(tab_id) == self.active {
                     let is_internal_tab = self
                         .tabs
@@ -2615,6 +3520,10 @@ impl App {
                 self.request_navigation(NavTarget::Active, url);
             }
             UserEvent::Eval { tag, value } => {
+                if tag == "ai-context" {
+                    self.handle_ai_context_eval(&value);
+                    return;
+                }
                 if let Some(smoke) = self.smoke.as_mut() {
                     smoke.last_eval = Some((tag, value));
                 }
@@ -2647,6 +3556,87 @@ impl App {
                 filename,
                 success,
             } => self.handle_download_completed(url, filename, success),
+            UserEvent::AiMsg(body) => self.handle_ai_message(&body),
+            UserEvent::AiDelta { gen, text } => {
+                if gen == self.ai_gen && self.ai_busy {
+                    self.ai_stream_text.push_str(&text);
+                    if let Some(panel) = &self.ai_panel {
+                        let _ = panel.evaluate_script(&ai_delta_script(&text));
+                    }
+                }
+            }
+            UserEvent::AiDone { gen, finish_reason } => {
+                if gen == self.ai_gen && self.ai_busy {
+                    self.ai_busy = false;
+                    let text = self.ai_stream_text.trim().to_string();
+                    self.ai_stream_text.clear();
+                    let content = if text.is_empty() {
+                        "(sem resposta)".to_string()
+                    } else {
+                        text
+                    };
+                    self.ai_messages.push(StoredAiMessage::assistant(content));
+                    if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
+                        self.ai_error = err;
+                    }
+                    self.ai_status = match finish_reason.as_deref() {
+                        Some(reason) if !reason.trim().is_empty() => {
+                            format!("Resposta concluída ({}).", reason.trim())
+                        }
+                        _ => "Resposta concluída.".to_string(),
+                    };
+                    self.push_ai_state();
+                    if let Some(panel) = &self.ai_panel {
+                        let _ = panel.evaluate_script(&ai_done_script(finish_reason.as_deref()));
+                    }
+                }
+            }
+            UserEvent::AiError { gen, message } => {
+                if gen == self.ai_gen && self.ai_busy {
+                    self.ai_busy = false;
+                    let partial = self.ai_stream_text.trim().to_string();
+                    self.ai_stream_text.clear();
+                    if !partial.is_empty() {
+                        self.ai_messages.push(StoredAiMessage::assistant(partial));
+                        let _ = self.ai_store.save_history(&self.ai_messages);
+                    }
+                    self.ai_error = message;
+                    self.ai_status = "Erro no envio.".to_string();
+                    let error = self.ai_error.clone();
+                    self.push_ai_state();
+                    if let Some(panel) = &self.ai_panel {
+                        let _ = panel.evaluate_script(&ai_error_script(&error));
+                    }
+                }
+            }
+            UserEvent::NetLog {
+                tab_id,
+                method,
+                uri,
+                status,
+            } => {
+                if self.tabs.iter().any(|t| t.id == tab_id) {
+                    let method = method.trim();
+                    let method = if method.is_empty() { "GET" } else { method };
+                    let uri = uri.trim();
+                    let (level, message) = if status > 0 {
+                        let level = if status >= 500 {
+                            LogLevel::Error
+                        } else if status >= 400 {
+                            LogLevel::Warn
+                        } else {
+                            LogLevel::Info
+                        };
+                        (level, format!("{method} {uri} → {status}"))
+                    } else {
+                        (
+                            LogLevel::Warn,
+                            format!("{method} {uri} → sem status"),
+                        )
+                    };
+                    self.push_tab_log(tab_id, LogEntry::network(level, message));
+                }
+            }
         }
     }
 
@@ -2726,6 +3716,37 @@ impl App {
             });
         }) {
             eprintln!("[smoke] evaluate_script_with_callback (diálogo) falhou: {err}");
+        }
+    }
+
+    fn eval_ai(&mut self, tag: &str, script: &str) {
+        let proxy = self.proxy.clone();
+        let tag = tag.to_string();
+        let Some(panel) = &self.ai_panel else {
+            eprintln!("[smoke] painel de IA não existe");
+            return;
+        };
+        if let Err(err) = panel.evaluate_script_with_callback(script, move |value| {
+            let _ = proxy.send_event(UserEvent::Eval {
+                tag: tag.clone(),
+                value,
+            });
+        }) {
+            eprintln!("[smoke] evaluate_script_with_callback (IA) falhou: {err}");
+        }
+    }
+
+    fn post_from_ai(&mut self, message: &str) {
+        let script = format!(
+            "window.ipc && window.ipc.postMessage({});",
+            serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        let Some(panel) = &self.ai_panel else {
+            eprintln!("[smoke] painel de IA não existe para post");
+            return;
+        };
+        if let Err(err) = panel.evaluate_script(&script) {
+            eprintln!("[smoke] evaluate_script (IA) falhou: {err}");
         }
     }
 
@@ -3977,9 +4998,377 @@ impl App {
                             1,
                         );
                     }
+                    // v2.7: painel de IA, cofre cifrado (DPAPI + Argon2id +
+                    // XChaCha20), persistência de provedor/modelo/URL base e
+                    // streaming SSE real contra um servidor local falso.
+                    self.set_smoke_phase(66);
+                    self.post_from_chrome(r#"{"type":"aiTogglePanel"}"#);
+                }
+            }
+            66 => {
+                // Espera o painel existir e mandar `ready` (que carrega o estado).
+                if self.ai_open && self.ai_ready && self.ai_panel.is_some() && since >= Duration::from_millis(300) {
+                    self.set_smoke_phase(67);
+                    self.eval_ai(
+                        "ai-open",
+                        "JSON.stringify(window.__oniAi.getState())",
+                    );
+                } else if since >= Duration::from_secs(10) {
+                    let (open, ready, has) = (self.ai_open, self.ai_ready, self.ai_panel.is_some());
+                    self.fail_smoke(
+                        &format!("painel de IA não abriu (open={open}, ready={ready}, has={has})"),
+                        1,
+                    );
+                }
+            }
+            67 => {
+                if let Some(result) = self.smoke_take_eval("ai-open") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let provider = value.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    let model = value.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                    let providers = value
+                        .get("providers")
+                        .and_then(|v| v.as_array())
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    if provider != "deepseek" || model != "deepseek-chat" || providers != 3 {
+                        self.fail_smoke(
+                            &format!(
+                                "estado inicial de IA inesperado: provider={provider:?} model={model:?} providers={providers}"
+                            ),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(68);
+                    self.post_from_ai(r#"{"type":"ai","action":"setProvider","provider":"openai"}"#);
+                }
+            }
+            68 => {
+                if since >= Duration::from_millis(400) {
+                    let ai = self.config.settings().ai.clone();
+                    if ai.provider != "openai" || ai.model != "gpt-4.1" {
+                        self.fail_smoke(
+                            &format!(
+                                "setProvider openai não persistiu: provider={:?} model={:?}",
+                                ai.provider, ai.model
+                            ),
+                            1,
+                        );
+                    }
+                    let Some(port) = self.ai_mock.as_ref().map(|mock| mock.port) else {
+                        self.fail_smoke("servidor SSE falso indisponível", 1);
+                    };
+                    self.set_smoke_phase(69);
+                    let msg = format!(
+                        r#"{{"type":"ai","action":"setBaseUrl","url":"http://127.0.0.1:{port}/v1"}}"#
+                    );
+                    self.post_from_ai(&msg);
+                }
+            }
+            69 => {
+                if since >= Duration::from_millis(400) {
+                    let Some(port) = self.ai_mock.as_ref().map(|mock| mock.port) else {
+                        self.fail_smoke("servidor SSE falso indisponível", 1);
+                    };
+                    let expected = format!("http://127.0.0.1:{port}/v1");
+                    let ai = self.config.settings().ai.clone();
+                    let saved = ai.base_urls.get("openai").cloned().unwrap_or_default();
+                    if saved != expected {
+                        self.fail_smoke(
+                            &format!("setBaseUrl não persistiu: salvo={saved:?} esperado={expected:?}"),
+                            1,
+                        );
+                    }
+                    let persisted = std::fs::read_to_string(self.config.path()).unwrap_or_default();
+                    if !persisted.contains("\"provider\": \"openai\"")
+                        || !persisted.contains("\"model\": \"gpt-4.1\"")
+                        || !persisted.contains(&expected)
+                    {
+                        self.fail_smoke(
+                            &format!("config.json não persistiu a configuração de IA: {persisted}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(70);
+                    self.post_from_ai(
+                        r#"{"type":"ai","action":"saveKey","key":"sk-smoke-secret-123456"}"#,
+                    );
+                }
+            }
+            70 => {
+                // A primeira abertura do cofre gera chave DPAPI + Argon2id;
+                // espera o vault existir antes de inspecionar os arquivos.
+                let vault_path = self.ai_store.vault_path();
+                let keystore_path = self.ai_store.keystore_path();
+                if vault_path.exists() && keystore_path.exists() && since >= Duration::from_millis(300) {
+                    let raw_vault = std::fs::read(&vault_path).unwrap_or_default();
+                    let raw_keystore = std::fs::read(&keystore_path).unwrap_or_default();
+                    let config_raw = std::fs::read_to_string(self.config.path()).unwrap_or_default();
+                    let needle = b"sk-smoke-secret-123456";
+                    let contains = |hay: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+                    if contains(&raw_vault) || contains(&raw_keystore) || config_raw.contains("sk-smoke") || config_raw.contains("123456") {
+                        self.fail_smoke("chave de API em claro no vault/keystore/config", 1);
+                    }
+                    if raw_vault.windows(6).any(|w| w == b"sk-smo") {
+                        self.fail_smoke("prefixo da chave em claro no vault", 1);
+                    }
+                    self.set_smoke_phase(71);
+                    self.eval_ai("ai-key", "JSON.stringify(window.__oniAi.getState())");
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "cofre de IA não foi criado (vault={} keystore={} warning={:?})",
+                            vault_path.exists(),
+                            keystore_path.exists(),
+                            self.ai_store.warning()
+                        ),
+                        1,
+                    );
+                }
+            }
+            71 => {
+                if let Some(result) = self.smoke_take_eval("ai-key") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let raw = value.to_string();
+                    if raw.contains("sk-smoke-secret-123456") || raw.contains("123456") {
+                        self.fail_smoke(&format!("estado do painel vazou a chave: {raw}"), 1);
+                    }
+                    let openai = value
+                        .get("providers")
+                        .and_then(|v| v.as_array())
+                        .and_then(|list| {
+                            list.iter()
+                                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("openai"))
+                        });
+                    let saved = openai
+                        .and_then(|p| p.get("keySaved"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let masked = openai
+                        .and_then(|p| p.get("keyMasked"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !saved || masked != "••••3456" {
+                        self.fail_smoke(
+                            &format!("chave não aparece salva/mascarada no painel: saved={saved} masked={masked:?}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(72);
+                    self.post_from_ai(r#"{"type":"ai","action":"send","prompt":"Ola oni"}"#);
+                }
+            }
+            72 => {
+                let mock_requests = self
+                    .ai_mock
+                    .as_ref()
+                    .map(|mock| mock.request_count())
+                    .unwrap_or(0);
+                let last_assistant = self
+                    .ai_messages
+                    .last()
+                    .filter(|m| m.role == "assistant")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if !self.ai_busy && mock_requests >= 1 && last_assistant.contains("Ola do oni") {
+                    let body = self
+                        .ai_mock
+                        .as_ref()
+                        .and_then(|mock| mock.last_request())
+                        .unwrap_or_default();
+                    if !body.contains("Ola oni") {
+                        self.fail_smoke(&format!("pedido à IA sem o prompt: {body}"), 1);
+                    }
+                    let raw_vault = std::fs::read(self.ai_store.vault_path()).unwrap_or_default();
+                    let needle = "Ola do oni";
+                    if raw_vault.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                        self.fail_smoke("resposta em claro no vault.bin", 1);
+                    }
+                    if self.ai_messages.len() != 2
+                        || self.ai_messages[0].content != "Ola oni"
+                        || self.ai_messages[0].role != "user"
+                    {
+                        self.fail_smoke(
+                            &format!("histórico após streaming inesperado: {:?}", self.ai_messages),
+                            1,
+                        );
+                    }
+                    // Botão "Enviar contexto atual para a IA": aba ativa é
+                    // oni://configuracoes, contexto deve ir no corpo do pedido.
+                    self.set_smoke_phase(73);
+                    self.post_from_ai(r#"{"type":"ai","action":"sendContext","prompt":""}"#);
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "streaming SSE não concluiu: busy={} requests={mock_requests} last_assistant={last_assistant:?} error={:?}",
+                            self.ai_busy, self.ai_error
+                        ),
+                        1,
+                    );
+                }
+            }
+            73 => {
+                let mock_requests = self
+                    .ai_mock
+                    .as_ref()
+                    .map(|mock| mock.request_count())
+                    .unwrap_or(0);
+                let last_role = self.ai_messages.last().map(|m| m.role.clone()).unwrap_or_default();
+                if !self.ai_busy && mock_requests >= 2 && last_role == "assistant" && self.ai_messages.len() >= 4 {
+                    let body = self
+                        .ai_mock
+                        .as_ref()
+                        .and_then(|mock| mock.last_request())
+                        .unwrap_or_default();
+                    if !body.contains("oni://configuracoes") {
+                        self.fail_smoke(
+                            &format!("pedido de contexto sem URL da aba ativa: {body}"),
+                            1,
+                        );
+                    }
+                    if !body.contains("Configura\\u00e7\\u00f5es") && !body.contains("Configurações") && !body.contains("configuracoes") {
+                        self.fail_smoke(
+                            &format!("pedido de contexto sem texto da página: {body}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(74);
+                    self.post_from_ai(r#"{"type":"ai","action":"clearHistory"}"#);
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "envio de contexto não concluiu: busy={} requests={mock_requests} msgs={} error={:?}",
+                            self.ai_busy,
+                            self.ai_messages.len(),
+                            self.ai_error
+                        ),
+                        1,
+                    );
+                }
+            }
+            74 => {
+                if since >= Duration::from_millis(400) {
+                    if !self.ai_messages.is_empty() {
+                        self.fail_smoke(
+                            &format!("clearHistory não limpou memória: {:?}", self.ai_messages),
+                            1,
+                        );
+                    }
+                    self.eval_ai("ai-after-clear", "JSON.stringify(window.__oniAi.getState())");
+                    self.set_smoke_phase(75);
+                }
+            }
+            75 => {
+                if let Some(result) = self.smoke_take_eval("ai-after-clear") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let msgs = value.get("messages").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(1);
+                    let saved = value
+                        .get("providers")
+                        .and_then(|v| v.as_array())
+                        .and_then(|list| list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some("openai")))
+                        .and_then(|p| p.get("keySaved"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if msgs != 0 || !saved {
+                        self.fail_smoke(
+                            &format!("estado após clearHistory inesperado: msgs={msgs} keySaved={saved}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(76);
+                    self.post_from_ai(r#"{"type":"ai","action":"clearKey"}"#);
+                }
+            }
+            76 => {
+                if since >= Duration::from_millis(500) {
+                    let raw_vault = std::fs::read(self.ai_store.vault_path()).unwrap_or_default();
+                    let needle = b"sk-smoke-secret-123456";
+                    if raw_vault.windows(needle.len()).any(|w| w == needle) {
+                        self.fail_smoke("chave continuou no vault após clearKey", 1);
+                    }
+                    self.set_smoke_phase(77);
+                    self.post_from_ai(r#"{"type":"ai","action":"send","prompt":"sem chave"}"#);
+                }
+            }
+            77 => {
+                if since >= Duration::from_millis(400) {
+                    if self.ai_busy || self.ai_error != AI_ERR_NO_KEY {
+                        self.fail_smoke(
+                            &format!(
+                                "envio sem chave deveria falhar com aviso: busy={} error={:?}",
+                                self.ai_busy, self.ai_error
+                            ),
+                            1,
+                        );
+                    }
+                    if self.ai_messages.iter().any(|m| m.content == "sem chave") {
+                        self.fail_smoke("mensagem sem chave entrou no histórico", 1);
+                    }
+                    self.eval_ai("ai-no-key", "JSON.stringify(window.__oniAi.getState())");
+                    self.set_smoke_phase(78);
+                }
+            }
+            78 => {
+                if let Some(result) = self.smoke_take_eval("ai-no-key") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let error = value.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    let saved = value
+                        .get("providers")
+                        .and_then(|v| v.as_array())
+                        .and_then(|list| list.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some("openai")))
+                        .and_then(|p| p.get("keySaved"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if error != AI_ERR_NO_KEY || saved {
+                        self.fail_smoke(
+                            &format!("estado sem chave inesperado: error={error:?} keySaved={saved}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(79);
+                    self.post_from_ai(r#"{"type":"ai","action":"closePanel"}"#);
+                }
+            }
+            79 => {
+                if since >= Duration::from_millis(300) {
+                    if self.ai_open {
+                        self.fail_smoke("closePanel não fechou o painel de IA", 1);
+                    }
+                    self.set_smoke_phase(80);
+                    self.eval_chrome(
+                        "ai-chrome-closed",
+                        "JSON.stringify({pressed:(document.getElementById('aiToggle')||{}).getAttribute('aria-pressed')})",
+                    );
+                }
+            }
+            80 => {
+                if let Some(result) = self.smoke_take_eval("ai-chrome-closed") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let pressed = value.get("pressed").and_then(|v| v.as_str()).unwrap_or("");
+                    if pressed != "false" {
+                        self.fail_smoke(
+                            &format!("botão de IA no chrome não voltou a aria-pressed=false: {value}"),
+                            1,
+                        );
+                    }
                     let title = self.active_tab_summary().1;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer + ai/panel/provider/vault/dpapi/streaming/context (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status

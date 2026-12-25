@@ -406,6 +406,32 @@
   .tor-chip[data-tor="error"] { color: #fecaca; border-color: #7f1d1d; background: #2a1417; }
   .tor-chip[data-tor="error"] .tor-dot { background: var(--danger); }
 
+  /* v2.7: botão do painel lateral de IA */
+  .ai-toggle {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: #c6d1de;
+    cursor: default;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .ai-toggle svg { width: 18px; height: 18px; display: block; }
+  .ai-toggle:hover { background: var(--hover); color: #fff; }
+  .ai-toggle:active { background: var(--press); }
+  .ai-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .ai-toggle[aria-pressed="true"] {
+    color: #ccfbf1;
+    border-color: rgba(45, 212, 191, 0.55);
+    background: rgba(45, 212, 191, 0.12);
+  }
+
   @media (max-width: 720px) {
     .tor-label { display: none; }
     .tor-chip { padding: 0 9px; }
@@ -529,6 +555,10 @@
       <span class="tor-dot" aria-hidden="true"></span>
       <span id="torLabel" class="tor-label">Tor: desligado</span>
     </button>
+
+    <button id="aiToggle" class="ai-toggle" type="button" title="Assistente de IA" aria-label="Abrir painel de IA" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8.8-1.9z"/></svg>
+    </button>
   </div>
 
   <div class="progress" id="progress" aria-hidden="true"><div class="progress-bar"></div></div>
@@ -561,6 +591,7 @@
   var statusEl = document.getElementById("status");
   var torChip = document.getElementById("torChip");
   var torLabel = document.getElementById("torLabel");
+  var aiToggle = document.getElementById("aiToggle");
 
   /* ---------- State ---------- */
 
@@ -923,10 +954,18 @@
 
   /* ---------- Bridge (defined before any listener) ---------- */
 
+  function setAiOpen(open) {
+    var isOpen = open === true;
+    aiToggle.setAttribute("aria-pressed", isOpen ? "true" : "false");
+    aiToggle.title = isOpen ? "Fechar painel de IA" : "Assistente de IA";
+    aiToggle.setAttribute("aria-label", isOpen ? "Fechar painel de IA" : "Abrir painel de IA");
+  }
+
   window.__oni = {
     dispatch: dispatch,
     focusOmnibox: focusOmnibox,
-    getState: getState
+    getState: getState,
+    setAiOpen: setAiOpen
   };
 
   /* ---------- Events ---------- */
@@ -960,6 +999,12 @@
       send({ type: "torStart" });
     }
   });
+
+  if (aiToggle) {
+    aiToggle.addEventListener("click", function () {
+      send({ type: "aiTogglePanel" });
+    });
+  }
 
   input.addEventListener("input", function () {
     dirty = true;

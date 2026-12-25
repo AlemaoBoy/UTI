@@ -1,6 +1,6 @@
 [package]
 name = "oni-v2"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 description = "oni browser v2 — WebView2 lab shell with local SOCKS5 proxy, on-demand Arti Tor, internal pages and native AI"
 
@@ -16,6 +16,8 @@ oni-config = { path = "../crates/oni-config" }
 oni-about = { path = "../crates/oni-about" }
 oni-netd = { path = "../crates/oni-netd" }
 oni-adblock = { path = "../crates/oni-adblock" }
+oni-ai = { path = "../crates/oni-ai" }
+oni-vault = { path = "../crates/oni-vault" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
