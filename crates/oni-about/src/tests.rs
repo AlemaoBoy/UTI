@@ -1,6 +1,6 @@
 use super::*;
 
-const ALL_PAGES: [Page; 8] = [
+const ALL_PAGES: [Page; 10] = [
     Page::Start,
     Page::Version,
     Page::Licenses,
@@ -8,6 +8,8 @@ const ALL_PAGES: [Page; 8] = [
     Page::Leak,
     Page::History,
     Page::Downloads,
+    Page::Permissions,
+    Page::Error,
     Page::NotFound,
 ];
 
@@ -41,6 +43,8 @@ fn page_url_is_exact_for_every_page() {
     assert_eq!(page_url(Page::Leak), "oni://leak");
     assert_eq!(page_url(Page::History), "oni://history");
     assert_eq!(page_url(Page::Downloads), "oni://downloads");
+    assert_eq!(page_url(Page::Permissions), "oni://permissoes");
+    assert_eq!(page_url(Page::Error), "oni://error");
     assert_eq!(page_url(Page::NotFound), "oni://notfound");
     assert_eq!(ONI_SCHEME, "oni");
 }
@@ -55,6 +59,8 @@ fn parse_oni_url_all_pages_and_variants() {
         ("leak", Page::Leak),
         ("history", Page::History),
         ("downloads", Page::Downloads),
+        ("permissoes", Page::Permissions),
+        ("error", Page::Error),
     ];
     for (slug, page) in pairs {
         assert_eq!(parse_oni_url(&format!("oni://{slug}")), Some(page));
@@ -140,6 +146,8 @@ fn parse_internal_input_about_aliases() {
         ("about:leak", "oni://leak"),
         ("about:history", "oni://history"),
         ("about:downloads", "oni://downloads"),
+        ("about:permissoes", "oni://permissoes"),
+        ("about:permissions", "oni://permissoes"),
         ("about:start", "oni://start"),
         ("about:newtab", "oni://start"),
         ("about:home", "oni://start"),
@@ -358,6 +366,7 @@ fn assert_safe_document(html: &str, page: Page) {
         ("oni://leak", "Diagnóstico"),
         ("oni://history", "Histórico"),
         ("oni://downloads", "Downloads"),
+        ("oni://permissoes", "Permissões"),
         ("oni://version", "Versão"),
         ("oni://licenses", "Licenças"),
     ];
@@ -374,8 +383,8 @@ fn assert_safe_document(html: &str, page: Page) {
     // Count only the attribute as rendered on a nav link (`...">`), not the
     // CSS selector `[aria-current="page"]`.
     let current_count = html.matches("aria-current=\"page\">").count();
-    if page == Page::NotFound {
-        assert_eq!(current_count, 0, "notfound should have no current nav");
+    if page == Page::NotFound || page == Page::Error {
+        assert_eq!(current_count, 0, "{page:?} should have no current nav");
     } else {
         assert_eq!(current_count, 1, "page {page:?} should mark exactly one nav");
         assert!(
@@ -462,6 +471,11 @@ fn render_escapes_dynamic_text_everywhere() {
         ),
         download_row("a&b.txt", "data:text/html,<script>alert(7)</script>", "ok", None),
     ];
+    data.permissions = vec![PermissionRow {
+        host: "<b>host</b>\" onmouseover=alert(8)".to_string(),
+        kind: "<script>alert(10)</script>".to_string(),
+        allowed: true,
+    }];
 
     for page in ALL_PAGES {
         let html = render(page, &data);
@@ -521,6 +535,17 @@ fn render_escapes_dynamic_text_everywhere() {
 
     let version = render(Page::Version, &data);
     assert!(version.contains("&lt;script&gt;alert(9)&lt;/script&gt;"));
+
+    let permissions = render(Page::Permissions, &data);
+    assert!(permissions.contains("&lt;b&gt;host&lt;/b&gt;&quot; onmouseover=alert(8)"));
+    assert!(permissions.contains("&lt;script&gt;alert(10)&lt;/script&gt;"));
+    assert!(!permissions.contains("<b>host</b>"));
+    assert!(!permissions.contains("<script>alert(10)</script>"));
+
+    let error = render_for_url("oni://error?url=%3Cscript%3Ealert(11)%3C%2Fscript%3E&reason=dns", &data);
+    assert!(error.contains("&lt;script&gt;alert(11)&lt;/script&gt;"));
+    assert!(!error.contains("<script>alert(11)</script>"));
+    assert!(!error.contains("Tentar novamente"));
 }
 
 #[test]
@@ -937,4 +962,166 @@ fn licenses_page_has_components_and_licenses() {
         assert!(html.contains(needle), "licenses missing {needle:?}");
     }
     assert!(html.contains("target=\"_blank\" rel=\"noopener noreferrer\""));
+}
+
+// 11. Query preservation, error page, permissions page, history filter
+
+#[test]
+fn error_query_is_preserved_and_dropped_for_other_pages() {
+    let raw = "oni://error?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&reason=dns&code=13";
+    assert_eq!(parse_oni_url(raw), Some(Page::Error));
+    assert_eq!(parse_internal_input(raw).as_deref(), Some(raw));
+    assert_eq!(
+        canonicalize("http://oni.error?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&reason=dns&code=13")
+            .as_deref(),
+        Some(raw)
+    );
+    assert_eq!(
+        to_workaround_url(raw).as_deref(),
+        Some("http://oni.error?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&reason=dns&code=13")
+    );
+    assert_eq!(canonicalize(raw).as_deref(), Some(raw));
+    // Empty or absent query stays bare.
+    assert_eq!(parse_internal_input("oni://error").as_deref(), Some("oni://error"));
+    assert_eq!(
+        parse_internal_input("oni://error#frag").as_deref(),
+        Some("oni://error")
+    );
+    assert_eq!(
+        to_workaround_url("oni://error").as_deref(),
+        Some("http://oni.error")
+    );
+    // Other pages drop queries as before.
+    assert_eq!(canonicalize("http://oni.tor?x=1").as_deref(), Some("oni://tor"));
+    assert_eq!(
+        to_workaround_url("oni://permissoes?x=1").as_deref(),
+        Some("http://oni.permissoes")
+    );
+    assert_eq!(
+        canonicalize("oni://error/?url=x").as_deref(),
+        Some("oni://error?url=x")
+    );
+}
+
+#[test]
+fn error_page_renders_reason_retry_link_and_display_url() {
+    let url = "oni://error?url=https%3A%2F%2Fexample.com%2Fmissing%3Fx%3D1%26y%3D2&reason=dns&code=13";
+    let html = render_for_url(url, &Data::default());
+    assert!(html.contains("Endereço não encontrado"));
+    assert!(html.contains("<p class=\"code\">13</p>"));
+    assert!(html.contains("https://example.com/missing?x=1&amp;y=2"));
+    assert!(html.contains(
+        "href=\"https://example.com/missing?x=1&amp;y=2\" target=\"_blank\" rel=\"noopener noreferrer\">Tentar novamente</a>"
+    ));
+    assert!(html.contains("href=\"oni://start\""));
+    assert!(html.contains("Ir para o Início"));
+    assert_eq!(html.matches("aria-current=\"page\">").count(), 0);
+
+    // Non-retryable target: no retry link, target still shown escaped.
+    let bad = "oni://error?url=javascript%3Aalert(1)&reason=cert";
+    let html = render_for_url(bad, &Data::default());
+    assert!(html.contains("Certificado inválido"));
+    assert!(html.contains("javascript:alert(1)"));
+    assert!(!html.contains("Tentar novamente"));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(html.contains("<p class=\"code\">!</p>"));
+
+    // Unknown reason falls back to generic.
+    let other = "oni://error?reason=whatever";
+    let html = render_for_url(other, &Data::default());
+    assert!(html.contains("Erro de navegação"));
+    assert!(html.contains("Ocorreu um erro ao carregar esta página."));
+    assert!(html.contains("Sem conexão") == false);
+
+    // Bare oni://error is the generic error page.
+    let bare = render(Page::Error, &Data::default());
+    assert!(bare.contains("Erro de navegação"));
+    assert!(!bare.contains("Tentar novamente"));
+}
+
+#[test]
+fn error_reason_slugs_and_texts() {
+    for (slug, title) in [
+        ("dns", "Endereço não encontrado"),
+        ("connect", "Falha de conexão"),
+        ("timeout", "Tempo esgotado"),
+        ("cert", "Certificado inválido"),
+        ("reset", "Conexão interrompida"),
+        ("offline", "Sem conexão"),
+        ("other", "Erro de navegação"),
+        ("???", "Erro de navegação"),
+    ] {
+        let info = parse_error_info(Some(&format!("reason={slug}")));
+        assert_eq!(info.reason.title(), title, "slug = {slug}");
+    }
+    assert_eq!(parse_error_info(None), ErrorInfo::default());
+}
+
+#[test]
+fn permissions_page_empty_and_listed_rules() {
+    let empty = render(Page::Permissions, &Data::default());
+    assert!(empty.contains("Permissões de site"));
+    assert!(empty.contains("0 regras"));
+    assert!(empty.contains("Nenhuma regra de permissão salva."));
+    assert!(empty.contains("id=\"perm-form\""));
+    assert!(empty.contains("id=\"perm-host\""));
+    assert!(empty.contains("id=\"perm-kind\""));
+    assert!(empty.contains("id=\"perm-allowed\""));
+    assert!(empty.contains("Salvar regra"));
+    assert!(empty.contains("action: \"permissionSet\""));
+    assert!(empty.contains("action: \"permissionClear\""));
+    assert!(!empty.contains("data-perm-remove data-host="));
+
+    let mut data = Data::default();
+    data.permissions = vec![
+        PermissionRow {
+            host: "example.com".to_string(),
+            kind: "microfone".to_string(),
+            allowed: true,
+        },
+        PermissionRow {
+            host: "outro.test".to_string(),
+            kind: "localizacao".to_string(),
+            allowed: false,
+        },
+    ];
+    let html = render(Page::Permissions, &data);
+    assert!(html.contains("2 regras"));
+    assert!(html.contains(">example.com</span>"));
+    assert!(html.contains("Microfone"));
+    assert!(html.contains(">Permitido</span>"));
+    assert!(html.contains(">outro.test</span>"));
+    assert!(html.contains("Localização"));
+    assert!(html.contains(">Negado</span>"));
+    assert!(html.contains("data-perm-remove data-host=\"example.com\" data-kind=\"microfone\""));
+    assert!(html.contains("data-perm-remove data-host=\"outro.test\" data-kind=\"localizacao\""));
+    assert!(html.contains("href=\"oni://permissoes\" aria-current=\"page\">"));
+    assert!(html.contains("aria-current=\"page\"") && html.contains("href=\"oni://permissoes\""));
+    assert!(!html.contains("Nenhuma regra de permissão salva."));
+    // Known kinds are offered in the form.
+    for (key, _) in crate::pages::PERMISSION_KINDS {
+        assert!(html.contains(&format!("<option value=\"{key}\">")), "missing kind {key}");
+    }
+}
+
+#[test]
+fn history_page_has_client_side_filter() {
+    let mut data = Data::default();
+    data.history = vec![
+        history_row("Exemplo", "https://www.example.com/path/", 1_700_000_000_000),
+        history_row("Outro", "http://outro.test/", 1_700_000_111_000),
+    ];
+    let html = render(Page::History, &data);
+    assert!(html.contains("id=\"history-filter\""));
+    assert!(html.contains("id=\"history-list\""));
+    assert!(html.contains("id=\"history-no-match\""));
+    assert!(html.contains("placeholder=\"Filtrar por título ou endereço\""));
+    assert!(html.contains("data-filter=\"exemplo https://www.example.com/path/ example.com/path\""));
+    assert!(html.contains("<li data-filter=\"outro http://outro.test/ outro.test\">"));
+    assert!(html.contains("applyFilter"));
+    assert!(html.contains("Nenhum item corresponde ao filtro."));
+
+    let empty = render(Page::History, &Data::default());
+    assert!(!empty.contains("id=\"history-filter\""));
+    assert!(empty.contains("Nenhuma página no histórico."));
 }

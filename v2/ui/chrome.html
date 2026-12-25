@@ -979,7 +979,24 @@
 
   window.addEventListener("keydown", function (e) {
     if (e.defaultPrevented) return;
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    var zkey = (e.key || "").toLowerCase();
+    if (e.code === "Equal" || e.code === "NumpadAdd" || zkey === "+" || zkey === "=") {
+      e.preventDefault();
+      send({ type: "zoomIn" });
+      return;
+    }
+    if (e.code === "Minus" || e.code === "NumpadSubtract" || zkey === "-" || zkey === "_") {
+      e.preventDefault();
+      send({ type: "zoomOut" });
+      return;
+    }
+    if (e.code === "Digit0" || e.code === "Numpad0" || zkey === "0") {
+      e.preventDefault();
+      send({ type: "zoomReset" });
+      return;
+    }
+    if (e.shiftKey) return;
     var key = "";
     if (e.code === "KeyT") key = "t";
     else if (e.code === "KeyW") key = "w";

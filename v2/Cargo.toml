@@ -1,6 +1,6 @@
 [package]
 name = "oni-v2"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "oni browser v2 — WebView2 lab shell with local SOCKS5 proxy, on-demand Arti Tor, internal pages and native AI"
 
@@ -8,12 +8,17 @@ description = "oni browser v2 — WebView2 lab shell with local SOCKS5 proxy, on
 tao = "0.38"
 wry = "0.58"
 url = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 oni-policy = { path = "../crates/oni-policy" }
 oni-store = { path = "../crates/oni-store" }
 oni-config = { path = "../crates/oni-config" }
 oni-about = { path = "../crates/oni-about" }
 oni-netd = { path = "../crates/oni-netd" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [profile.release]
 opt-level = "s"

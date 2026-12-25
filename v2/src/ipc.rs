@@ -28,6 +28,9 @@ pub enum ChromeRequest {
     SelectTab(u64),
     TorStart,
     TorStop,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 /// Faz o parse tolerante de uma mensagem do chrome. Tipo desconhecido -> `None`.
@@ -59,6 +62,9 @@ pub fn parse_chrome_request(body: &str) -> Option<ChromeRequest> {
         "selectTab" => tab_id.map(ChromeRequest::SelectTab),
         "torStart" => Some(ChromeRequest::TorStart),
         "torStop" => Some(ChromeRequest::TorStop),
+        "zoomIn" => Some(ChromeRequest::ZoomIn),
+        "zoomOut" => Some(ChromeRequest::ZoomOut),
+        "zoomReset" => Some(ChromeRequest::ZoomReset),
         _ => None,
     }
 }
@@ -105,6 +111,9 @@ pub enum ContentAction {
     Reload,
     NextTab,
     PrevTab,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 /// Parse de `{"type":"shortcut","action":"..."}` vindo do webview de conteúdo.
@@ -123,6 +132,9 @@ pub fn parse_content_action(body: &str) -> Option<ContentAction> {
         "reload" => Some(ContentAction::Reload),
         "nextTab" => Some(ContentAction::NextTab),
         "prevTab" => Some(ContentAction::PrevTab),
+        "zoomIn" => Some(ContentAction::ZoomIn),
+        "zoomOut" => Some(ContentAction::ZoomOut),
+        "zoomReset" => Some(ContentAction::ZoomReset),
         _ => None,
     }
 }
@@ -139,6 +151,15 @@ pub enum InternalRequest {
     TorStop,
     SetRouteAll(bool),
     HistoryClear,
+    PermissionSet {
+        host: String,
+        kind: String,
+        allowed: bool,
+    },
+    PermissionClear {
+        host: String,
+        kind: String,
+    },
 }
 
 /// Parse de mensagens `type: "internal"` emitidas pelas páginas do `oni-about`.
@@ -175,8 +196,32 @@ pub fn parse_internal_request(body: &str) -> Option<InternalRequest> {
             value.get("enabled")?.as_bool()?,
         )),
         "historyClear" => Some(InternalRequest::HistoryClear),
+        "permissionSet" => {
+            let host = valid_permission_field(value.get("host")?.as_str()?, 253)?;
+            let kind = valid_permission_field(value.get("kind")?.as_str()?, 64)?;
+            let allowed = value.get("allowed")?.as_bool()?;
+            Some(InternalRequest::PermissionSet { host, kind, allowed })
+        }
+        "permissionClear" => {
+            let host = valid_permission_field(value.get("host")?.as_str()?, 253)?;
+            let kind = valid_permission_field(value.get("kind")?.as_str()?, 64)?;
+            Some(InternalRequest::PermissionClear { host, kind })
+        }
         _ => None,
     }
+}
+
+/// Campo textual de permissão (`host`/`kind`): não vazio, limitado e sem
+/// caracteres de controle.
+fn valid_permission_field(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(|c| c.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Estado de uma aba como o chrome o desenha.
@@ -321,6 +366,12 @@ mod tests {
         );
         assert_eq!(parse_chrome_request(r#"{"type":"torStart"}"#), Some(ChromeRequest::TorStart));
         assert_eq!(parse_chrome_request(r#"{"type":"torStop"}"#), Some(ChromeRequest::TorStop));
+        assert_eq!(parse_chrome_request(r#"{"type":"zoomIn"}"#), Some(ChromeRequest::ZoomIn));
+        assert_eq!(parse_chrome_request(r#"{"type":"zoomOut"}"#), Some(ChromeRequest::ZoomOut));
+        assert_eq!(
+            parse_chrome_request(r#"{"type":"zoomReset"}"#),
+            Some(ChromeRequest::ZoomReset)
+        );
     }
 
     #[test]
@@ -394,6 +445,18 @@ mod tests {
             parse_content_action(r#"{"type":"shortcut","action":"closeTab"}"#),
             Some(ContentAction::CloseTab)
         );
+        assert_eq!(
+            parse_content_action(r#"{"type":"shortcut","action":"zoomIn"}"#),
+            Some(ContentAction::ZoomIn)
+        );
+        assert_eq!(
+            parse_content_action(r#"{"type":"shortcut","action":"zoomOut"}"#),
+            Some(ContentAction::ZoomOut)
+        );
+        assert_eq!(
+            parse_content_action(r#"{"type":"shortcut","action":"zoomReset"}"#),
+            Some(ContentAction::ZoomReset)
+        );
         assert_eq!(parse_content_action(r#"{"type":"other","action":"newTab"}"#), None);
         assert_eq!(parse_content_action(r#"{"type":"shortcut","action":"eval"}"#), None);
         let padded = format!(
@@ -433,6 +496,35 @@ mod tests {
             parse_internal_request(r#"{"type":"internal","action":"historyClear"}"#),
             Some(InternalRequest::HistoryClear)
         );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionSet","host":"example.com","kind":"microfone","allowed":true}"#
+            ),
+            Some(InternalRequest::PermissionSet {
+                host: "example.com".into(),
+                kind: "microfone".into(),
+                allowed: true,
+            })
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionSet","host":" example.com ","kind":"camera","allowed":false}"#
+            ),
+            Some(InternalRequest::PermissionSet {
+                host: "example.com".into(),
+                kind: "camera".into(),
+                allowed: false,
+            })
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionClear","host":"example.com","kind":"microfone"}"#
+            ),
+            Some(InternalRequest::PermissionClear {
+                host: "example.com".into(),
+                kind: "microfone".into(),
+            })
+        );
     }
 
     #[test]
@@ -468,6 +560,36 @@ mod tests {
             " ".repeat(MAX_CONTENT_IPC_BYTES)
         );
         assert_eq!(parse_internal_request(&padded), None);
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionSet","host":"","kind":"camera","allowed":true}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionSet","host":"example.com","kind":"camera","allowed":"yes"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionSet","host":"example.com","kind":"camera"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionClear","host":"exa\u0000mple.com","kind":"camera"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"permissionClear","host":"example.com"}"#
+            ),
+            None
+        );
     }
 
     #[test]

@@ -4,6 +4,41 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.4] — 2026-12-25 — Essenciais de navegador
+
+### Adicionado
+- **Downloads**: pasta `data_dir/downloads`, nomes sanitizados e únicos
+  (`DownloadRow` em `oni-about`), handlers `download_started`/`download_completed`
+  do wry alimentando a lista em memória (até 200) e a página `oni://downloads`.
+- **Achar na página**: script injetado nas abas com shadow DOM, `CSS.highlights`
+  (`oni-find`/`oni-find-current`), contador `n/m`; Ctrl+F abre, Enter/Shift+Enter
+  e F3 circulam, Esc fecha; `window.__oniFind` exposto para o smoke.
+- **Zoom**: níveis de 25% a 500% por aba (`step_zoom`, `zoom_percent`), atalhos
+  Ctrl+/-/0 no chrome, IPC `zoomIn`/`zoomOut`/`zoomReset`, status `Zoom: N%`.
+- **Páginas de erro**: hook COM `NavigationCompleted`; falha de navegação externa
+  redireciona a aba para `oni://error?url=…&reason=…&code=…` com título,
+  descrição, URL de destino, `Tentar novamente` e `Ir para o Início`; histórico
+  só é gravado em navegação externa bem-sucedida.
+- **Permissões de site**: hook COM `PermissionRequested` + `PermissionStore`
+  persistido em `data_dir/permissions.json` (escrita atômica, 8 tipos),
+  página `oni://permissoes` (formulário e remoção de regras), ações internas
+  `permissionSet`/`permissionClear`; sem regra, vale `deny_device_permissions`
+  (padrão: negar). Tipos: microfone, câmera, localização, notificações, área de
+  transferência, downloads automáticos, arquivos, outros.
+- **Histórico**: filtro instantâneo por título/URL em `oni://history` com estado
+  "Nenhum item corresponde ao filtro".
+- `--smoke` estendido: zoom (110% → reset 100%), filtro do histórico, página
+  `oni://error` real via `http://127.0.0.1:9/` com achar na página, `oni://downloads`,
+  `oni://permissoes` (set/clear) e download real por âncora blob com verificação
+  do arquivo em disco.
+
+### Alterado
+- `v2/Cargo.toml` 2.4.0; dependências `serde`, `webview2-com 0.39` e
+  `windows-core 0.62` (hooks COM pós-build da aba).
+- `crates/oni-about`: `Page::Error`/`Page::Permissions`, `DownloadRow`,
+  `PermissionRow`, `ErrorReason`, query preservada apenas em `oni://error`,
+  aliases `about:permissoes`/`about:permissions`.
+
 ## [v2.3] — 2026-12-25 — Páginas internas `about:`/`oni://` e aba inicial
 
 ### Adicionado

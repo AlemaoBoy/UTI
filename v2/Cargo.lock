@@ -3218,16 +3218,19 @@ dependencies = [
 
 [[package]]
 name = "oni-v2"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "oni-about",
  "oni-config",
  "oni-netd",
  "oni-policy",
  "oni-store",
+ "serde",
  "serde_json",
  "tao",
  "url",
+ "webview2-com",
+ "windows-core",
  "wry",
 ]
 

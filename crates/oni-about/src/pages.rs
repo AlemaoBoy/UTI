@@ -1,6 +1,6 @@
 //! HTML rendering for the internal `oni://` pages.
 
-use crate::{Data, HistoryRow, Page, TorStateView};
+use crate::{Data, ErrorInfo, HistoryRow, Page, TorStateView};
 
 /// Content-Security-Policy applied to every internal page.
 pub const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
@@ -377,6 +377,33 @@ p:last-child { margin-bottom: 0; }
 .notfound { text-align: center; padding: 34px 0 8px; }
 .notfound .code { margin: 0; font-size: 54px; font-weight: 750; color: var(--accent); line-height: 1; letter-spacing: -0.03em; }
 .notfound p { margin-top: 12px; }
+[hidden] { display: none !important; }
+.filter-row { margin: 18px 0 0; }
+.filter-input {
+  width: 100%;
+  background: var(--bg-field);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 14px;
+}
+.filter-input:focus { outline: none; border-color: var(--focus); box-shadow: 0 0 0 3px var(--accent-soft); }
+.perm-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.perm-form input, .perm-form select {
+  background: var(--bg-field);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 14px;
+}
+.perm-form input { flex: 1 1 200px; min-width: 0; }
+.perm-form select { flex: 0 1 auto; }
+.errorpage .lead { max-width: 640px; margin-left: auto; margin-right: auto; }
+.errorpage code { overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .site-header { padding: 16px 16px 12px; }
   main.page { padding: 20px 16px 30px; }
@@ -466,6 +493,57 @@ const SCRIPT: &str = r#"
       send({type:"internal",action:"historyClear"});
     });
   }
+
+  var filter = document.getElementById("history-filter");
+  var historyList = document.getElementById("history-list");
+  if (filter && historyList) {
+    var noMatch = document.getElementById("history-no-match");
+    var items = historyList.querySelectorAll("li[data-filter]");
+    var applyFilter = function () {
+      var q = filter.value.trim().toLowerCase();
+      var shown = 0;
+      for (var k = 0; k < items.length; k++) {
+        var hay = items[k].getAttribute("data-filter") || "";
+        var hit = !q || hay.indexOf(q) !== -1;
+        items[k].hidden = !hit;
+        if (hit) shown++;
+      }
+      if (noMatch) noMatch.hidden = shown !== 0;
+    };
+    filter.addEventListener("input", applyFilter);
+    applyFilter();
+  }
+
+  var permForm = document.getElementById("perm-form");
+  if (permForm) {
+    permForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var hostEl = document.getElementById("perm-host");
+      var kindEl = document.getElementById("perm-kind");
+      var allowEl = document.getElementById("perm-allowed");
+      var host = hostEl ? hostEl.value.trim() : "";
+      if (!host) {
+        if (hostEl) hostEl.focus();
+        return;
+      }
+      send({
+        type: "internal",
+        action: "permissionSet",
+        host: host,
+        kind: kindEl ? kindEl.value : "outros",
+        allowed: allowEl ? allowEl.value === "allow" : false
+      });
+    });
+  }
+
+  document.addEventListener("click", function (e) {
+    var target = e.target;
+    var btn = target && target.closest ? target.closest("[data-perm-remove]") : null;
+    if (!btn) return;
+    var host = btn.getAttribute("data-host") || "";
+    var kind = btn.getAttribute("data-kind") || "";
+    if (host && kind) send({type: "internal", action: "permissionClear", host: host, kind: kind});
+  });
 
   var times = document.querySelectorAll("time[data-ms]");
   for (var j = 0; j < times.length; j++) {
@@ -635,6 +713,8 @@ fn nav_label(page: Page) -> &'static str {
         Page::Leak => "Diagnóstico",
         Page::History => "Histórico",
         Page::Downloads => "Downloads",
+        Page::Permissions => "Permissões",
+        Page::Error => "Erro",
         Page::Version => "Versão",
         Page::Licenses => "Licenças",
         Page::NotFound => "Não encontrado",
@@ -650,12 +730,13 @@ fn page_title(page: Page) -> &'static str {
         Page::Leak => "Diagnóstico de vazamento",
         Page::History => "Histórico",
         Page::Downloads => "Downloads",
+        Page::Permissions => "Permissões",
+        Page::Error => "Erro de navegação",
         Page::NotFound => "Página não encontrada",
     }
 }
 
-/// Renders the full HTML document for `page` from `data`.
-pub fn render(page: Page, data: &Data) -> String {
+fn render_page(page: Page, error: &ErrorInfo, data: &Data) -> String {
     let content = match page {
         Page::Start => render_start(data),
         Page::Version => render_version(data),
@@ -664,14 +745,32 @@ pub fn render(page: Page, data: &Data) -> String {
         Page::Leak => render_leak(data),
         Page::History => render_history(data),
         Page::Downloads => render_downloads(data),
+        Page::Permissions => render_permissions(data),
+        Page::Error => render_error(error),
         Page::NotFound => render_not_found(),
     };
-    let current = if page == Page::NotFound {
+    let current = if page == Page::NotFound || page == Page::Error {
         None
     } else {
         Some(page)
     };
-    shell(current, page_title(page), &content, data)
+    let title = if page == Page::Error {
+        error.reason.title()
+    } else {
+        page_title(page)
+    };
+    shell(current, title, &content, data)
+}
+
+/// Renders the full HTML document for `page` from `data`.
+pub fn render(page: Page, data: &Data) -> String {
+    render_page(page, &ErrorInfo::default(), data)
+}
+
+/// Renders a page with parsed error details (`Page::Error` uses `error`;
+/// every other page ignores it).
+pub(crate) fn render_with_error(page: Page, error: &ErrorInfo, data: &Data) -> String {
+    render_page(page, error, data)
 }
 
 fn tor_chip_label(state: &TorStateView) -> &'static str {
@@ -787,8 +886,11 @@ fn render_history_item(row: &HistoryRow) -> String {
     };
     let link = external_link(&row.url, &title, "item-title");
     let friendly = escape(&friendly_url(&row.url));
+    let filter = escape(
+        &format!("{} {} {}", row.title, row.url, friendly_url(&row.url)).to_lowercase(),
+    );
     format!(
-        "<li>{link}<span class=\"item-meta\">{friendly}<span class=\"sep\">·</span><time data-ms=\"{}\">—</time></span></li>\n",
+        "<li data-filter=\"{filter}\">{link}<span class=\"item-meta\">{friendly}<span class=\"sep\">·</span><time data-ms=\"{}\">—</time></span></li>\n",
         row.visited_at_ms
     )
 }
@@ -1055,12 +1157,128 @@ fn render_history(data: &Data) -> String {
     if data.history.is_empty() {
         out.push_str("<div class=\"empty\">Nenhuma página no histórico.</div>\n");
     } else {
-        out.push_str("<div class=\"card\" style=\"margin-top:18px\">\n<ul class=\"list\">\n");
+        out.push_str("<div class=\"filter-row\">\n");
+        out.push_str("<input id=\"history-filter\" class=\"filter-input\" type=\"search\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"Filtrar por título ou endereço\" aria-label=\"Filtrar histórico\">\n");
+        out.push_str("</div>\n");
+        out.push_str("<div class=\"card\" style=\"margin-top:14px\">\n<ul class=\"list\" id=\"history-list\">\n");
         for row in &data.history {
             out.push_str(&render_history_item(row));
         }
         out.push_str("</ul>\n</div>\n");
+        out.push_str("<div id=\"history-no-match\" class=\"empty\" hidden>Nenhum item corresponde ao filtro.</div>\n");
     }
+    out
+}
+
+pub(crate) const PERMISSION_KINDS: [(&str, &str); 8] = [
+    ("microfone", "Microfone"),
+    ("camera", "Câmera"),
+    ("localizacao", "Localização"),
+    ("notificacoes", "Notificações"),
+    ("area_de_transferencia", "Área de transferência"),
+    ("downloads_automaticos", "Downloads automáticos"),
+    ("arquivos", "Arquivos"),
+    ("outros", "Outros"),
+];
+
+fn permission_kind_label(kind: &str) -> String {
+    for (key, label) in PERMISSION_KINDS {
+        if key == kind {
+            return label.to_string();
+        }
+    }
+    kind.to_string()
+}
+
+fn render_permissions(data: &Data) -> String {
+    let count = data.permissions.len();
+    let count_label = if count == 1 {
+        "1 regra".to_string()
+    } else {
+        format!("{count} regras")
+    };
+    let mut out = String::new();
+    out.push_str("<h1>Permissões de site</h1>\n");
+    out.push_str("<p class=\"lead\">Regras por site para microfone, câmera, localização e outras permissões. Sem regra salva, vale o padrão do navegador (permissões de dispositivo negadas, quando ativado).</p>\n");
+
+    out.push_str("<div class=\"card\">\n<h2>Adicionar regra</h2>\n");
+    out.push_str("<form id=\"perm-form\" class=\"perm-form\">\n");
+    out.push_str("<input id=\"perm-host\" type=\"text\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"exemplo.com\" aria-label=\"Site\" required>\n");
+    out.push_str("<select id=\"perm-kind\" aria-label=\"Permissão\">\n");
+    for (key, label) in PERMISSION_KINDS {
+        out.push_str(&format!(
+            "<option value=\"{}\">{}</option>\n",
+            escape(key),
+            escape(label)
+        ));
+    }
+    out.push_str("</select>\n");
+    out.push_str("<select id=\"perm-allowed\" aria-label=\"Decisão\">\n<option value=\"allow\">Permitir</option>\n<option value=\"deny\">Negar</option>\n</select>\n");
+    out.push_str("<button type=\"submit\" class=\"btn\">Salvar regra</button>\n");
+    out.push_str("</form>\n</div>\n");
+
+    out.push_str(&format!(
+        "<h2 class=\"section-title\">{}</h2>\n",
+        escape(&count_label)
+    ));
+    if data.permissions.is_empty() {
+        out.push_str("<div class=\"empty\">Nenhuma regra de permissão salva.</div>\n");
+        return out;
+    }
+    out.push_str("<div class=\"card\">\n<ul class=\"list\">\n");
+    for row in &data.permissions {
+        let (badge_class, badge_label) = if row.allowed {
+            ("badge badge-ok", "Permitido")
+        } else {
+            ("badge badge-err", "Negado")
+        };
+        out.push_str("<li>\n<div class=\"spread\">\n<div>\n");
+        out.push_str(&format!(
+            "<span class=\"item-title\">{}</span>\n",
+            escape(&row.host)
+        ));
+        out.push_str(&format!(
+            "<span class=\"item-meta\">{} <span class=\"{}\">{}</span></span>\n",
+            escape(&permission_kind_label(&row.kind)),
+            badge_class,
+            badge_label
+        ));
+        out.push_str("</div>\n");
+        out.push_str(&format!(
+            "<button type=\"button\" class=\"btn btn-ghost\" data-perm-remove data-host=\"{}\" data-kind=\"{}\">Remover</button>\n",
+            escape(&row.host),
+            escape(&row.kind)
+        ));
+        out.push_str("</div>\n</li>\n");
+    }
+    out.push_str("</ul>\n</div>\n");
+    out
+}
+
+fn render_error(error: &ErrorInfo) -> String {
+    let mut out = String::new();
+    out.push_str("<section class=\"notfound errorpage\">\n");
+    match error.code {
+        Some(code) => out.push_str(&format!("<p class=\"code\">{code}</p>\n")),
+        None => out.push_str("<p class=\"code\">!</p>\n"),
+    }
+    out.push_str(&format!("<h1>{}</h1>\n", escape(error.reason.title())));
+    out.push_str(&format!(
+        "<p class=\"lead\">{}</p>\n",
+        escape(error.reason.description())
+    ));
+    if let Some(url) = &error.display_url {
+        out.push_str(&format!(
+            "<p class=\"small muted\"><code>{}</code></p>\n",
+            escape(url)
+        ));
+    }
+    out.push_str("<div class=\"row\" style=\"justify-content:center\">\n");
+    if let Some(target) = &error.target {
+        out.push_str(&external_link(target, "Tentar novamente", "btn"));
+    }
+    out.push_str(&internal_link(Page::Start, "Ir para o Início", "btn btn-ghost"));
+    out.push_str("</div>\n</section>\n");
     out
 }
 

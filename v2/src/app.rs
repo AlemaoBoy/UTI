@@ -1,10 +1,10 @@
-//! Estado do navegador v2 (v2.3 — páginas internas `oni://`): abas, chrome,
-//! layout, proxy local do `oni-netd`, `oni-about` servido por protocolo custom
-//! no workaround `http://oni.<page>`, motor Tor sob demanda e ações internas
-//! (navegar, buscar, ligar/desligar Tor, tudo pelo Tor, limpar histórico).
+//! Estado do navegador v2 (v2.4 — essenciais de navegador): abas, chrome,
+//! layout, proxy local do `oni-netd`, `oni-about` no workaround
+//! `http://oni.<page>`, motor Tor sob demanda, downloads, achar na página,
+//! zoom, páginas de erro de navegação e permissões de site.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,13 +15,26 @@ use tao::window::Window;
 use url::Url;
 use wry::http::Request;
 #[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{
     NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, Rect, WebContext, WebView,
     WebViewBuilder,
 };
 
-use oni_about::{Data as AboutData, DownloadRow, HistoryRow, TorStateView};
+#[cfg(windows)]
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_WEB_ERROR_STATUS,
+};
+#[cfg(windows)]
+use webview2_com::{take_pwstr, NavigationCompletedEventHandler, PermissionRequestedEventHandler};
+#[cfg(windows)]
+use windows_core::{BOOL, PWSTR};
+
+use oni_about::{
+    Data as AboutData, DownloadRow, HistoryRow, PermissionRow, TorStateView,
+};
 use oni_config::{ConfigStore, Settings};
 use oni_netd::{Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
 use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDecision};
@@ -31,6 +44,7 @@ use crate::ipc::{
     self, ChromeRequest, ContentAction, DialogRequest, InternalRequest, TabView, TorView,
     MAX_CHROME_IPC_BYTES, MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
 };
+use crate::permissions::{normalize_host, PermissionStore};
 
 /// Altura lógica do webview de chrome (abas + barra de endereço).
 pub const CHROME_HEIGHT: f64 = 84.0;
@@ -114,6 +128,255 @@ pub fn search_url(query: &str) -> String {
     }
 }
 
+// ------------------------------------------------------------------ zoom
+
+/// Zoom padrão de uma aba nova.
+pub const DEFAULT_ZOOM: f64 = 1.0;
+/// Níveis de zoom oferecidos pelos atalhos (25% a 500%).
+pub const ZOOM_LEVELS: [f64; 17] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
+
+/// Percentual inteiro exibido no status (`Zoom: 110%`).
+pub fn zoom_percent(zoom: f64) -> i64 {
+    (zoom * 100.0).round() as i64
+}
+
+/// Próximo nível de zoom a partir de `current` (`delta` +1/-1), limitado ao
+/// primeiro/último nível. Valores fora da tabela caem no nível mais próximo.
+pub fn step_zoom(current: f64, delta: i32) -> f64 {
+    let mut idx = 0usize;
+    let mut best = f64::MAX;
+    for (i, level) in ZOOM_LEVELS.iter().enumerate() {
+        let dist = (level - current).abs();
+        if dist < best {
+            best = dist;
+            idx = i;
+        }
+    }
+    let next = (idx as i32 + delta).clamp(0, ZOOM_LEVELS.len() as i32 - 1) as usize;
+    ZOOM_LEVELS[next]
+}
+
+// ------------------------------------------------------------- downloads
+
+/// Subpasta de `data_dir` onde os downloads são salvos.
+pub const DOWNLOADS_DIR_NAME: &str = "downloads";
+/// Teto de caracteres do nome de arquivo sanitizado.
+const MAX_FILENAME_CHARS: usize = 120;
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
+/// Sanitiza o nome de arquivo sugerido pelo download: descarta diretórios,
+/// caracteres proibidos no Windows, nomes reservados e excesso de tamanho.
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .collect();
+    cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    if cleaned.is_empty() {
+        return "download".to_string();
+    }
+    if cleaned.chars().count() > MAX_FILENAME_CHARS {
+        let (stem, ext) = split_ext(&cleaned);
+        let ext_len = ext.chars().count();
+        let keep = MAX_FILENAME_CHARS.saturating_sub(ext_len);
+        let stem: String = stem.chars().take(keep).collect();
+        cleaned = format!("{stem}{ext}");
+    }
+    let (stem, ext) = split_ext(&cleaned);
+    if is_windows_reserved_name(stem) {
+        cleaned = format!("_{stem}{ext}");
+    }
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(pos) if pos > 0 => (&name[..pos], &name[pos..]),
+        _ => (name, ""),
+    }
+}
+
+/// Escolhe um nome livre dentro de `dir` para `filename`, acrescentando
+/// ` (1)`, ` (2)`… antes da extensão quando o arquivo já existe.
+pub fn unique_download_name(filename: &str, exists: impl Fn(&str) -> bool) -> String {
+    if !exists(filename) {
+        return filename.to_string();
+    }
+    let (stem, ext) = split_ext(filename);
+    for n in 1..=9999u32 {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem}-{}{ext}", now_ms())
+}
+
+/// Caminho final dentro de `dir` para o download sugerido `filename`.
+fn download_destination(dir: &Path, filename: &str) -> (String, PathBuf) {
+    let clean = sanitize_filename(filename);
+    let name = unique_download_name(&clean, |candidate| dir.join(candidate).exists());
+    let path = dir.join(&name);
+    (name, path)
+}
+
+// ------------------------------------------------------------ error page
+
+/// Mapeia `COREWEBVIEW2_WEB_ERROR_STATUS` (valor numérico estável) para o
+/// slug de motivo aceito por `oni://error`.
+pub fn error_reason_slug(status: i32) -> &'static str {
+    match status {
+        // CERTIFICATE_COMMON_NAME_IS_INCORRECT(1), CERTIFICATE_EXPIRED(2),
+        // CLIENT_CERTIFICATE_CONTAINS_ERRORS(3), CERTIFICATE_REVOKED(4),
+        // CERTIFICATE_IS_INVALID(5)
+        1..=5 => "cert",
+        // SERVER_UNREACHABLE(6), CANNOT_CONNECT(12)
+        6 | 12 => "connect",
+        // TIMEOUT(7)
+        7 => "timeout",
+        // CONNECTION_ABORTED(9), CONNECTION_RESET(10)
+        9 | 10 => "reset",
+        // DISCONNECTED(11)
+        11 => "offline",
+        // HOST_NAME_NOT_RESOLVED(13)
+        13 => "dns",
+        _ => "other",
+    }
+}
+
+/// Monta `oni://error?url=…&reason=…&code=…` com a URL original codificada.
+pub fn error_page_url(target: &str, reason: &str, code: u32) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("url", target);
+    query.append_pair("reason", reason);
+    query.append_pair("code", &code.to_string());
+    format!("oni://error?{}", query.finish())
+}
+
+// ---------------------------------------------------------- permissions
+
+/// Mapeia `COREWEBVIEW2_PERMISSION_KIND` (valor numérico estável) para a
+/// chave exibida em `oni://permissoes`.
+pub fn permission_kind_key(kind: i32) -> &'static str {
+    match kind {
+        // MICROPHONE(1)
+        1 => "microfone",
+        // CAMERA(2)
+        2 => "camera",
+        // GEOLOCATION(3)
+        3 => "localizacao",
+        // NOTIFICATIONS(4)
+        4 => "notificacoes",
+        // CLIPBOARD_READ(6)
+        6 => "area_de_transferencia",
+        // MULTIPLE_AUTOMATIC_DOWNLOADS(7)
+        7 => "downloads_automaticos",
+        // FILE_READ_WRITE(8)
+        8 => "arquivos",
+        _ => "outros",
+    }
+}
+
+/// Plugados depois do build da aba (COM WebView2):
+/// - `NavigationCompleted`: histórico só em sucesso; falha em navegação
+///   externa redireciona a aba para `oni://error`.
+/// - `PermissionRequested`: aplica as regras de `PermissionStore` por host;
+///   sem regra, vale `deny_default`.
+#[cfg(windows)]
+fn attach_tab_hooks(
+    webview: &WebView,
+    id: u64,
+    proxy: EventLoopProxy<UserEvent>,
+    permissions: Arc<Mutex<PermissionStore>>,
+    deny_default: bool,
+) {
+    let core = webview.webview();
+    let mut token: i64 = 0;
+
+    let p_nav = proxy.clone();
+    let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut ok = BOOL(0);
+        let _ = unsafe { args.IsSuccess(&mut ok) };
+        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+        let _ = unsafe { args.WebErrorStatus(&mut status) };
+        let mut source = String::new();
+        if let Some(wv) = sender.as_ref() {
+            let mut raw = PWSTR::null();
+            if unsafe { wv.Source(&mut raw) }.is_ok() {
+                source = take_pwstr(raw);
+            }
+        }
+        let _ = p_nav.send_event(UserEvent::NavigationDone {
+            tab_id: id,
+            success: ok.as_bool(),
+            error_status: status.0,
+            url: source,
+        });
+        Ok(())
+    }));
+    if let Err(err) = unsafe { core.add_NavigationCompleted(&nav_handler, &mut token) } {
+        eprintln!("[oni] add_NavigationCompleted falhou: {err}");
+    }
+
+    let mut token: i64 = 0;
+    let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw_uri = PWSTR::null();
+        let uri = if unsafe { args.Uri(&mut raw_uri) }.is_ok() {
+            take_pwstr(raw_uri)
+        } else {
+            String::new()
+        };
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+        let _ = unsafe { args.PermissionKind(&mut kind) };
+        let key = permission_kind_key(kind.0);
+        let host = normalize_host(&uri).unwrap_or_default();
+        let rule = if host.is_empty() {
+            None
+        } else {
+            permissions
+                .lock()
+                .ok()
+                .and_then(|store| store.decide(&host, key))
+        };
+        let state = match rule {
+            Some(true) => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            Some(false) => COREWEBVIEW2_PERMISSION_STATE_DENY,
+            None if deny_default => COREWEBVIEW2_PERMISSION_STATE_DENY,
+            None => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        };
+        let _ = unsafe { args.SetState(state) };
+        Ok(())
+    }));
+    if let Err(err) = unsafe { core.add_PermissionRequested(&perm_handler, &mut token) } {
+        eprintln!("[oni] add_PermissionRequested falhou: {err}");
+    }
+}
+
 /// Instantâneo compartilhado entre o app e o handler do protocolo `oni`
 /// (o handler roda em callback `'static`; o app atualiza o snapshot).
 #[derive(Debug, Clone)]
@@ -127,6 +390,7 @@ pub struct AboutState {
     pub deny_device_permissions: bool,
     pub history: Vec<HistoryRow>,
     pub downloads: Vec<DownloadRow>,
+    pub permissions: Vec<PermissionRow>,
 }
 
 impl AboutState {
@@ -141,6 +405,7 @@ impl AboutState {
             deny_device_permissions: self.deny_device_permissions,
             history: self.history.clone(),
             downloads: self.downloads.clone(),
+            permissions: self.permissions.clone(),
         }
     }
 }
@@ -320,6 +585,25 @@ pub enum UserEvent {
     Eval { tag: String, value: String },
     /// Estado do motor Tor emitido pelo `oni-netd`.
     TorState(TorState),
+    /// Resultado final de uma navegação da aba (COM `NavigationCompleted`).
+    NavigationDone {
+        tab_id: u64,
+        success: bool,
+        error_status: i32,
+        url: String,
+    },
+    /// Download iniciado (já com nome/caminho finais em `data_dir/downloads`).
+    DownloadStarted {
+        url: String,
+        filename: String,
+        path: String,
+    },
+    /// Download terminou (sucesso ou falha).
+    DownloadCompleted {
+        url: String,
+        filename: String,
+        success: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,28 +635,259 @@ pub enum DialogMode {
     Error,
 }
 
-/// Script injetado no início de cada documento das abas.
-/// Reporta atalhos de teclado (Ctrl+L/T/W/R/Tab) via IPC; só a janela principal.
+/// Script injetado no início de cada documento das abas (só a janela principal).
+/// Reporta atalhos (Ctrl+L/T/W/R/Tab/+/−/0, Ctrl+F) via IPC e mantém a barra
+/// "achar na página" em shadow DOM + CSS Custom Highlight API, imune ao CSP
+/// da página.
 const CONTENT_INIT_SCRIPT: &str = r#"
 (function () {
   if (window.top !== window) return;
-  window.addEventListener('keydown', function (e) {
-    if (!e.ctrlKey || e.altKey || e.metaKey) return;
-    var k = (e.key || '').toLowerCase();
-    var action = null;
-    if (k === 'l') action = 'focusOmnibox';
-    else if (k === 't') action = 'newTab';
-    else if (k === 'w') action = 'closeTab';
-    else if (k === 'r') action = 'reload';
-    else if (k === 'tab') action = e.shiftKey ? 'prevTab' : 'nextTab';
-    if (!action) return;
+
+  function post(msg) {
     try {
-      e.preventDefault();
-      e.stopPropagation();
       if (window.ipc && window.ipc.postMessage) {
-        window.ipc.postMessage(JSON.stringify({ type: 'shortcut', action: action }));
+        window.ipc.postMessage(JSON.stringify(msg));
       }
     } catch (_) {}
+  }
+
+  /* ---------- achar na página ---------- */
+  var findHost = null, findShadow = null, findBar = null, findInput = null, findCount = null;
+  var findOpen = false, findRanges = [], findIndex = 0, findQuery = '';
+  var highlightSheetAdded = false;
+
+  function ensureHighlightStyle() {
+    if (highlightSheetAdded) return;
+    highlightSheetAdded = true;
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(
+        '::highlight(oni-find) { background-color: #fde047; color: #111827; }' +
+        '::highlight(oni-find-current) { background-color: #fb923c; color: #111827; }'
+      );
+      var existing = document.adoptedStyleSheets || [];
+      document.adoptedStyleSheets = existing.concat([sheet]);
+    } catch (_) {}
+  }
+
+  function ensureFindBar() {
+    if (findHost) return true;
+    var root = document.documentElement;
+    if (!root || !root.attachShadow) return false;
+    var host = document.createElement('div');
+    host.id = '__oni_find_host';
+    var shadow = null;
+    try { shadow = host.attachShadow({ mode: 'open' }); } catch (_) { shadow = null; }
+    if (!shadow) return false;
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(
+        ':host { all: initial; position: fixed; top: 10px; right: 14px; z-index: 2147483647; }' +
+        '.bar { display: flex; align-items: center; gap: 6px; background: #171c24; color: #e9eff6; border: 1px solid #3a4658; border-radius: 10px; padding: 6px 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45); font: 13px/1.2 system-ui, sans-serif; }' +
+        '.bar[hidden] { display: none; }' +
+        'input { width: 190px; background: #0f141a; color: #e9eff6; border: 1px solid #3a4658; border-radius: 6px; padding: 4px 8px; font: inherit; outline: none; }' +
+        'input:focus { border-color: #5eead4; }' +
+        '.count { min-width: 44px; text-align: center; color: #a3b0c2; font-variant-numeric: tabular-nums; }' +
+        'button { background: transparent; color: #e9eff6; border: 1px solid transparent; border-radius: 6px; padding: 3px 7px; cursor: pointer; font: inherit; }' +
+        'button:hover { background: rgba(255,255,255,.08); }'
+      );
+      shadow.adoptedStyleSheets = [sheet];
+    } catch (_) {}
+    var bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.hidden = true;
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Achar na página';
+    input.setAttribute('aria-label', 'Achar na página');
+    input.spellcheck = false;
+    var count = document.createElement('span');
+    count.className = 'count';
+    count.textContent = '0/0';
+    var prev = document.createElement('button');
+    prev.type = 'button'; prev.textContent = '\u2191'; prev.title = 'Anterior (Shift+Enter)';
+    var next = document.createElement('button');
+    next.type = 'button'; next.textContent = '\u2193'; next.title = 'Próximo (Enter)';
+    var close = document.createElement('button');
+    close.type = 'button'; close.textContent = '\u00d7'; close.title = 'Fechar (Esc)';
+    bar.appendChild(input); bar.appendChild(count); bar.appendChild(prev);
+    bar.appendChild(next); bar.appendChild(close);
+    shadow.appendChild(bar);
+    root.appendChild(host);
+    findHost = host; findShadow = shadow; findBar = bar; findInput = input; findCount = count;
+    input.addEventListener('input', function () { runFind(input.value); });
+    prev.addEventListener('click', function () { stepFind(-1); });
+    next.addEventListener('click', function () { stepFind(1); });
+    close.addEventListener('click', function () { closeFind(); });
+    return true;
+  }
+
+  function findMatches(query) {
+    var out = [];
+    var q = String(query || '').toLowerCase();
+    if (!q) return out;
+    var body = document.body || document.documentElement;
+    if (!body) return out;
+    var nodes = [], full = '', starts = [];
+    var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, null);
+    var n;
+    while ((n = walker.nextNode())) {
+      var p = n.parentNode;
+      if (!p) continue;
+      var tag = p.nodeName ? p.nodeName.toLowerCase() : '';
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'textarea' || tag === 'title') continue;
+      if (findHost && (p === findHost || findHost.contains(p))) continue;
+      var v = n.nodeValue || '';
+      if (!v) continue;
+      starts.push(full.length);
+      nodes.push(n);
+      full += v;
+    }
+    var hay = full.toLowerCase();
+    var from = 0, idx;
+    while (out.length < 500 && (idx = hay.indexOf(q, from)) !== -1) {
+      var end = idx + q.length;
+      var a = 0, b = starts.length - 1, sa = 0;
+      while (a <= b) { var m = (a + b) >> 1; if (starts[m] <= idx) { sa = m; a = m + 1; } else { b = m - 1; } }
+      var ea = sa, a2 = sa, b2 = starts.length - 1;
+      while (a2 <= b2) { var m2 = (a2 + b2) >> 1; if (starts[m2] < end) { ea = m2; a2 = m2 + 1; } else { b2 = m2 - 1; } }
+      try {
+        var range = document.createRange();
+        range.setStart(nodes[sa], idx - starts[sa]);
+        range.setEnd(nodes[ea], end - starts[ea]);
+        out.push(range);
+      } catch (_) {}
+      from = idx + Math.max(1, q.length);
+    }
+    return out;
+  }
+
+  function applyFindHighlights() {
+    if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return;
+    try {
+      CSS.highlights.delete('oni-find');
+      CSS.highlights.delete('oni-find-current');
+      if (!findRanges.length) return;
+      var all = new Highlight();
+      for (var i = 0; i < findRanges.length; i++) all.add(findRanges[i]);
+      CSS.highlights.set('oni-find', all);
+      if (findRanges[findIndex]) {
+        var cur = new Highlight();
+        cur.add(findRanges[findIndex]);
+        CSS.highlights.set('oni-find-current', cur);
+      }
+    } catch (_) {}
+  }
+
+  function scrollToCurrentMatch() {
+    var r = findRanges[findIndex];
+    if (!r) return;
+    var node = r.startContainer;
+    var el = node && node.nodeType === 1 ? node : (node ? node.parentElement : null);
+    if (el && el.scrollIntoView) {
+      try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_) {}
+    }
+  }
+
+  function updateFindCount() {
+    if (!findCount) return;
+    findCount.textContent = findRanges.length ? (findIndex + 1) + '/' + findRanges.length : '0/0';
+  }
+
+  function getFindState() {
+    return { open: findOpen, query: findQuery, count: findRanges.length, index: findIndex };
+  }
+
+  function runFind(query) {
+    findQuery = String(query || '');
+    findRanges = findMatches(findQuery);
+    findIndex = 0;
+    applyFindHighlights();
+    scrollToCurrentMatch();
+    updateFindCount();
+    return getFindState();
+  }
+
+  function stepFind(delta) {
+    if (!findRanges.length) return getFindState();
+    var len = findRanges.length;
+    findIndex = ((findIndex + delta) % len + len) % len;
+    applyFindHighlights();
+    scrollToCurrentMatch();
+    updateFindCount();
+    return getFindState();
+  }
+
+  function openFind(initial) {
+    ensureHighlightStyle();
+    if (!ensureFindBar()) return getFindState();
+    findOpen = true;
+    findBar.hidden = false;
+    if (initial !== undefined && initial !== null) findInput.value = String(initial);
+    runFind(findInput.value);
+    try { findInput.focus(); findInput.select(); } catch (_) {}
+    return getFindState();
+  }
+
+  function closeFind() {
+    findOpen = false;
+    if (findBar) findBar.hidden = true;
+    findRanges = [];
+    findIndex = 0;
+    findQuery = '';
+    applyFindHighlights();
+    if (findInput) { try { findInput.blur(); } catch (_) {} }
+    return getFindState();
+  }
+
+  window.__oniFind = {
+    open: function (q) { return openFind(q); },
+    close: function () { return closeFind(); },
+    next: function () { return stepFind(1); },
+    prev: function () { return stepFind(-1); },
+    state: function () { return getFindState(); }
+  };
+
+  /* ---------- atalhos ---------- */
+  window.addEventListener('keydown', function (e) {
+    var k = (e.key || '').toLowerCase();
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (k === 'f') {
+        e.preventDefault(); e.stopPropagation();
+        openFind();
+        return;
+      }
+      var action = null;
+      if (k === 'l') action = 'focusOmnibox';
+      else if (k === 't') action = 'newTab';
+      else if (k === 'w') action = 'closeTab';
+      else if (k === 'r') action = 'reload';
+      else if (k === 'tab') action = e.shiftKey ? 'prevTab' : 'nextTab';
+      else if (k === '+' || k === '=' || e.code === 'NumpadAdd') action = 'zoomIn';
+      else if (k === '-' || k === '_' || e.code === 'NumpadSubtract') action = 'zoomOut';
+      else if (k === '0' || e.code === 'Numpad0') action = 'zoomReset';
+      if (!action) return;
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'shortcut', action: action });
+      return;
+    }
+    if (findOpen) {
+      if (k === 'escape' || k === 'esc') {
+        e.preventDefault(); e.stopPropagation();
+        closeFind();
+        return;
+      }
+      if (k === 'enter') {
+        e.preventDefault(); e.stopPropagation();
+        stepFind(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (k === 'f3') {
+        e.preventDefault(); e.stopPropagation();
+        stepFind(e.shiftKey ? -1 : 1);
+      }
+    }
   }, true);
 })();
 "#;
@@ -382,6 +897,7 @@ struct Tab {
     title: String,
     url: String,
     loading: bool,
+    zoom: f64,
     webview: WebView,
 }
 
@@ -398,6 +914,9 @@ pub struct Smoke {
     pub saw_version_load: bool,
     pub saw_tor_page_load: bool,
     pub saw_history_load: bool,
+    pub saw_downloads_load: bool,
+    pub saw_permissions_load: bool,
+    pub saw_error_load: bool,
     pub last_eval: Option<(String, String)>,
 }
 
@@ -413,6 +932,9 @@ impl Smoke {
             saw_version_load: false,
             saw_tor_page_load: false,
             saw_history_load: false,
+            saw_downloads_load: false,
+            saw_permissions_load: false,
+            saw_error_load: false,
             last_eval: None,
         }
     }
@@ -494,6 +1016,9 @@ pub struct App {
     route_all_flag: Arc<AtomicBool>,
     about_state: Arc<Mutex<AboutState>>,
     about_history: Vec<HistoryRow>,
+    downloads: Vec<DownloadRow>,
+    downloads_dir: PathBuf,
+    permissions: Arc<Mutex<PermissionStore>>,
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -613,6 +1138,24 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        let downloads_dir = data_dir.join(DOWNLOADS_DIR_NAME);
+        if let Err(err) = std::fs::create_dir_all(&downloads_dir) {
+            eprintln!("[oni] falha ao criar pasta de downloads: {err}");
+        }
+        let permissions_store = PermissionStore::open(data_dir.join("permissions.json"))
+            .unwrap_or_else(|err| {
+                eprintln!("[oni] permissões: {err}");
+                PermissionStore::new(data_dir.join("permissions.json"))
+            });
+        let about_permissions: Vec<PermissionRow> = permissions_store
+            .rules()
+            .into_iter()
+            .map(|rule| PermissionRow {
+                host: rule.host,
+                kind: rule.kind,
+                allowed: rule.allowed,
+            })
+            .collect();
         let about_state = Arc::new(Mutex::new(AboutState {
             version: VERSION.to_string(),
             tor: TorStateView::Off,
@@ -623,6 +1166,7 @@ impl App {
             deny_device_permissions: settings.privacy.deny_device_permissions,
             history: about_history.clone(),
             downloads: Vec::new(),
+            permissions: about_permissions,
         }));
 
         let mut app = Self {
@@ -652,6 +1196,9 @@ impl App {
             route_all_flag: Arc::new(AtomicBool::new(route_all)),
             about_state,
             about_history,
+            downloads: Vec::new(),
+            downloads_dir,
+            permissions: Arc::new(Mutex::new(permissions_store)),
         };
         app.open_tab(&start_url, true);
         if let Some(url) = startup_tor_url {
@@ -823,6 +1370,22 @@ impl App {
         guard.disable_webrtc = settings.privacy.disable_webrtc;
         guard.deny_device_permissions = settings.privacy.deny_device_permissions;
         guard.history = self.about_history.clone();
+        guard.downloads = self.downloads.clone();
+        guard.permissions = self
+            .permissions
+            .lock()
+            .map(|store| {
+                store
+                    .rules()
+                    .into_iter()
+                    .map(|rule| PermissionRow {
+                        host: rule.host,
+                        kind: rule.kind,
+                        allowed: rule.allowed,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     /// Reconstrói o instantâneo do histórico exibido nas páginas internas
@@ -965,13 +1528,15 @@ impl App {
         let p_nav = proxy.clone();
         let p_new = proxy.clone();
         let p_title = proxy.clone();
-        let p_load = proxy;
+        let p_load = proxy.clone();
+        let p_dl_start = proxy.clone();
+        let p_dl_done = proxy.clone();
         let bounds = self.content_rect();
         let args = browser_args(self.proxy_port, self.config.settings());
-        let deny_permissions = self.config.settings().privacy.deny_device_permissions;
         let tor_ready_flag = self.tor_ready_flag.clone();
         let route_all_flag = self.route_all_flag.clone();
         let about_protocol = self.about_state.clone();
+        let downloads_dir = self.downloads_dir.clone();
         let load_url = loadable_url(url);
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
@@ -982,7 +1547,32 @@ impl App {
                 let uri = request.uri().to_string();
                 internal_protocol_response(&uri, &about_protocol)
             })
-            .with_permission_handler(move |kind| permission_response(deny_permissions, kind))
+            .with_download_started_handler(move |target_url, path| {
+                let suggested = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "download".to_string());
+                let (filename, final_path) = download_destination(&downloads_dir, &suggested);
+                *path = final_path.clone();
+                let _ = p_dl_start.send_event(UserEvent::DownloadStarted {
+                    url: target_url,
+                    filename,
+                    path: final_path.to_string_lossy().into_owned(),
+                });
+                true
+            })
+            .with_download_completed_handler(move |target_url, path, success| {
+                let filename = path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let _ = p_dl_done.send_event(UserEvent::DownloadCompleted {
+                    url: target_url,
+                    filename,
+                    success,
+                });
+            })
             .with_initialization_script(CONTENT_INIT_SCRIPT)
             .with_ipc_handler(move |req: Request<String>| {
                 let source = req.uri().to_string();
@@ -1059,7 +1649,11 @@ impl App {
             .with_bounds(bounds);
 
         match builder.build_as_child(&self.window) {
-            Ok(webview) => Some(webview),
+            Ok(webview) => {
+                let deny_default = self.config.settings().privacy.deny_device_permissions;
+                attach_tab_hooks(&webview, id, self.proxy.clone(), self.permissions.clone(), deny_default);
+                Some(webview)
+            }
             Err(err) => {
                 eprintln!("[oni] falha ao criar webview da aba: {err}");
                 None
@@ -1080,6 +1674,7 @@ impl App {
             title: String::new(),
             url: canonical_tab_url(url),
             loading: true,
+            zoom: DEFAULT_ZOOM,
             webview,
         });
         if activate {
@@ -1315,6 +1910,9 @@ impl App {
                 _ => {}
             },
             ChromeRequest::TorStop => self.stop_tor(),
+            ChromeRequest::ZoomIn => self.apply_zoom(Some(1)),
+            ChromeRequest::ZoomOut => self.apply_zoom(Some(-1)),
+            ChromeRequest::ZoomReset => self.apply_zoom(None),
         }
     }
 
@@ -1402,6 +2000,33 @@ impl App {
                 self.status.clear();
                 self.push_state();
             }
+            InternalRequest::PermissionSet {
+                host,
+                kind,
+                allowed,
+            } => {
+                match self.permissions.lock() {
+                    Ok(mut store) => match store.set(&host, &kind, allowed) {
+                        Ok(()) => self.status.clear(),
+                        Err(err) => self.status = format!("Permissão inválida: {err}"),
+                    },
+                    Err(_) => self.status = "Falha ao acessar permissões".to_string(),
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::PermissionClear { host, kind } => {
+                match self.permissions.lock() {
+                    Ok(mut store) => {
+                        let _ = store.remove(&host, &kind);
+                    }
+                    Err(_) => self.status = "Falha ao acessar permissões".to_string(),
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
         }
     }
 
@@ -1420,7 +2045,26 @@ impl App {
             ContentAction::Reload => self.reload_active(),
             ContentAction::NextTab => self.cycle_tab(1),
             ContentAction::PrevTab => self.cycle_tab(-1),
+            ContentAction::ZoomIn => self.apply_zoom(Some(1)),
+            ContentAction::ZoomOut => self.apply_zoom(Some(-1)),
+            ContentAction::ZoomReset => self.apply_zoom(None),
         }
+    }
+
+    /// Aplica zoom na aba ativa (`None` = 100%) e mostra o percentual no status.
+    fn apply_zoom(&mut self, delta: Option<i32>) {
+        let Some(idx) = self.active_index() else {
+            return;
+        };
+        let tab = &mut self.tabs[idx];
+        let next = match delta {
+            None => DEFAULT_ZOOM,
+            Some(d) => step_zoom(tab.zoom, d),
+        };
+        tab.zoom = next;
+        let _ = tab.webview.zoom(next);
+        self.status = format!("Zoom: {}%", zoom_percent(next));
+        self.push_state();
     }
 
     fn handle_page_load(&mut self, tab_id: u64, phase: LoadPhase, url: String) {
@@ -1431,9 +2075,7 @@ impl App {
         if !url.is_empty() && url != "about:blank" {
             tab.url = url;
         }
-        let is_internal = tab.url.starts_with("oni://");
         let tab_url = tab.url.clone();
-        let mut recorded = false;
         match phase {
             LoadPhase::Started => {
                 tab.loading = true;
@@ -1441,13 +2083,6 @@ impl App {
             }
             LoadPhase::Finished => {
                 tab.loading = false;
-                let title = tab_title(tab);
-                if !is_internal {
-                    if let Some(history) = self.history.as_mut() {
-                        let _ = history.append(&tab_url, &title, now_ms());
-                        recorded = true;
-                    }
-                }
                 if let Some(smoke) = self.smoke.as_mut() {
                     if smoke.saw_chrome_ipc && tab_url.starts_with("https://example.com") {
                         smoke.saw_load_finished = true;
@@ -1458,14 +2093,100 @@ impl App {
                         smoke.saw_tor_page_load = true;
                     } else if tab_url == "oni://history" {
                         smoke.saw_history_load = true;
+                    } else if tab_url == "oni://downloads" {
+                        smoke.saw_downloads_load = true;
+                    } else if tab_url == "oni://permissoes" {
+                        smoke.saw_permissions_load = true;
+                    } else if tab_url.starts_with("oni://error") {
+                        smoke.saw_error_load = true;
                     }
                 }
             }
         }
-        if recorded {
-            self.refresh_about_history();
-        }
         self.push_state();
+    }
+
+    /// Resultado final de navegação (COM `NavigationCompleted`): registra
+    /// histórico só em sucesso externo; falha externa vira `oni://error`.
+    fn handle_navigation_done(&mut self, tab_id: u64, success: bool, error_status: i32, source: String) {
+        let source_canonical = canonical_tab_url(&source);
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let display_url = if !source_canonical.is_empty() && source_canonical != "about:blank" {
+            source_canonical
+        } else {
+            tab.url.clone()
+        };
+        if success {
+            let is_internal = display_url.starts_with("oni://");
+            if !is_internal && display_url != "about:blank" && !display_url.is_empty() {
+                let title = tab_title(tab);
+                if let Some(history) = self.history.as_mut() {
+                    let _ = history.append(&display_url, &title, now_ms());
+                    self.refresh_about_history();
+                }
+            }
+            return;
+        }
+        if display_url.is_empty()
+            || display_url == "about:blank"
+            || display_url.starts_with("oni://")
+        {
+            return;
+        }
+        let target = if display_url.starts_with("http://") || display_url.starts_with("https://")
+        {
+            display_url
+        } else {
+            tab.url.clone()
+        };
+        let reason = error_reason_slug(error_status);
+        let code = if error_status > 0 { error_status as u32 } else { 0 };
+        let err_url = error_page_url(&target, reason, code);
+        tab.url = err_url.clone();
+        tab.title.clear();
+        tab.loading = true;
+        let _ = tab.webview.load_url(&loadable_url(&err_url));
+        self.push_state();
+    }
+
+    fn handle_download_started(&mut self, url: String, filename: String, path: String) {
+        self.downloads.push(DownloadRow {
+            filename,
+            url,
+            state: "baixando…".to_string(),
+            path: Some(path),
+        });
+        if self.downloads.len() > 200 {
+            let overflow = self.downloads.len() - 200;
+            self.downloads.drain(0..overflow);
+        }
+        self.sync_about();
+    }
+
+    fn handle_download_completed(&mut self, url: String, filename: String, success: bool) {
+        let state = if success { "concluído" } else { "falhou" };
+        let idx = self
+            .downloads
+            .iter()
+            .rposition(|r| r.state == "baixando…" && (r.filename == filename || (filename.is_empty() && r.url == url)));
+        match idx {
+            Some(i) => self.downloads[i].state = state.to_string(),
+            None => {
+                self.downloads.push(DownloadRow {
+                    filename,
+                    url,
+                    state: state.to_string(),
+                    path: None,
+                });
+                if self.downloads.len() > 200 {
+                    let overflow = self.downloads.len() - 200;
+                    self.downloads.drain(0..overflow);
+                }
+            }
+        }
+        self.sync_about();
     }
 
 
@@ -1532,6 +2253,22 @@ impl App {
                 }
             }
             UserEvent::TorState(state) => self.handle_tor_state(state),
+            UserEvent::NavigationDone {
+                tab_id,
+                success,
+                error_status,
+                url,
+            } => self.handle_navigation_done(tab_id, success, error_status, url),
+            UserEvent::DownloadStarted {
+                url,
+                filename,
+                path,
+            } => self.handle_download_started(url, filename, path),
+            UserEvent::DownloadCompleted {
+                url,
+                filename,
+                success,
+            } => self.handle_download_completed(url, filename, success),
         }
     }
 
@@ -1709,8 +2446,8 @@ impl App {
         };
         let phase = smoke.phase;
         let since = smoke.phase_since.elapsed();
-        if smoke.started.elapsed() > Duration::from_secs(95) {
-            self.fail_smoke("timeout de 95s", 1);
+        if smoke.started.elapsed() > Duration::from_secs(140) {
+            self.fail_smoke("timeout de 140s", 1);
         }
         match phase {
             0 => {
@@ -2045,9 +2782,338 @@ impl App {
                             1,
                         );
                     }
+                    // v2.4: zoom pelos atalhos/IPC do chrome.
+                    self.set_smoke_phase(22);
+                    self.post_from_chrome(r#"{"type":"zoomIn"}"#);
+                }
+            }
+            22 => {
+                if since >= Duration::from_millis(400) {
+                    let zoom = self
+                        .tabs
+                        .iter()
+                        .find(|t| Some(t.id) == self.active)
+                        .map(|t| t.zoom)
+                        .unwrap_or(0.0);
+                    if (zoom - 1.1).abs() > 1e-6 || !self.status.contains("Zoom: 110%") {
+                        self.fail_smoke(
+                            &format!("zoomIn inesperado: zoom={zoom} status={:?}", self.status),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(23);
+                    self.post_from_chrome(r#"{"type":"zoomReset"}"#);
+                }
+            }
+            23 => {
+                if since >= Duration::from_millis(400) {
+                    let zoom = self
+                        .tabs
+                        .iter()
+                        .find(|t| Some(t.id) == self.active)
+                        .map(|t| t.zoom)
+                        .unwrap_or(0.0);
+                    if (zoom - 1.0).abs() > 1e-6 || !self.status.contains("Zoom: 100%") {
+                        self.fail_smoke(
+                            &format!("zoomReset inesperado: zoom={zoom} status={:?}", self.status),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(24);
+                    self.eval_tab(
+                        "history-filter",
+                        "(function(){var f=document.getElementById('history-filter');var list=document.getElementById('history-list');if(!f||!list)return JSON.stringify({ok:false});f.value='zzz-nada-xyz';f.dispatchEvent(new Event('input',{bubbles:true}));var none=document.getElementById('history-no-match');var noMatchShown=none?!none.hidden:false;var a=0;list.querySelectorAll('li[data-filter]').forEach(function(li){if(!li.hidden)a++;});f.value='example';f.dispatchEvent(new Event('input',{bubbles:true}));var b=0;list.querySelectorAll('li[data-filter]').forEach(function(li){if(!li.hidden)b++;});var noMatchAfter=none?!none.hidden:true;return JSON.stringify({ok:true,noMatchShown:noMatchShown,noMatchAfter:noMatchAfter,visibleAfterNoMatch:a,visibleAfterExample:b});})()",
+                    );
+                }
+            }
+            24 => {
+                if let Some(result) = self.smoke_take_eval("history-filter") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let no_match = value
+                        .get("noMatchShown")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let zero = value
+                        .get("visibleAfterNoMatch")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    let hit = value
+                        .get("visibleAfterExample")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if !ok || !no_match || zero != 0 || hit == 0 {
+                        self.fail_smoke(&format!("filtro do histórico falhou: {value}"), 1);
+                    }
+                    // v2.4: navegação que falha vira página `oni://error`.
+                    self.set_smoke_phase(25);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"http://127.0.0.1:9/"}"#);
+                }
+            }
+            25 => {
+                let (url, _, loading) = self.active_tab_summary();
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_error_load);
+                if url.starts_with("oni://error") && saw && !loading {
+                    self.set_smoke_phase(26);
+                    self.eval_tab(
+                        "dom-error",
+                        "JSON.stringify({h1:(document.querySelector('h1')||{}).textContent||'',text:document.body.innerText,href:location.href,retry:!!document.querySelector('a.btn')})",
+                    );
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!("página oni://error não abriu (url={url:?}, saw={saw}, loading={loading})"),
+                        1,
+                    );
+                }
+            }
+            26 => {
+                if let Some(result) = self.smoke_take_eval("dom-error") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let href = value.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    let retry = value.get("retry").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if h1.is_empty()
+                        || !retry
+                        || !text.contains("127.0.0.1:9")
+                        || !href.starts_with("http://oni.error")
+                        || !href.contains("reason=")
+                    {
+                        self.fail_smoke(&format!("página de erro inesperada: {value}"), 1);
+                    }
+                    // Achar na página na própria página de erro (tem "Tentar novamente").
+                    self.set_smoke_phase(27);
+                    self.eval_tab(
+                        "find",
+                        "(function(){var f=window.__oniFind;if(!f)return JSON.stringify({hasApi:false});var s=f.open('Tentar');var host=!!document.getElementById('__oni_find_host');var after=f.close();return JSON.stringify({hasApi:true,opened:s.open,count:s.count,host:host,closed:!after.open});})()",
+                    );
+                }
+            }
+            27 => {
+                if let Some(result) = self.smoke_take_eval("find") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let has_api = value.get("hasApi").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let opened = value.get("opened").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let count = value.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let host = value.get("host").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let closed = value.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !has_api || !opened || count == 0 || !host || !closed {
+                        self.fail_smoke(&format!("achar na página falhou: {value}"), 1);
+                    }
+                    self.set_smoke_phase(28);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://downloads"}"#);
+                }
+            }
+            28 => {
+                let (url, _, loading) = self.active_tab_summary();
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_downloads_load);
+                if url == "oni://downloads" && saw && !loading {
+                    self.set_smoke_phase(29);
+                    self.eval_tab(
+                        "dom-downloads",
+                        "JSON.stringify({h1:(document.querySelector('h1')||{}).textContent||'',text:document.body.innerText})",
+                    );
+                }
+            }
+            29 => {
+                if let Some(result) = self.smoke_take_eval("dom-downloads") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if h1 != "Downloads" || !text.contains("Nenhum download") {
+                        self.fail_smoke(&format!("página oni://downloads inesperada: {value}"), 1);
+                    }
+                    self.set_smoke_phase(30);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://permissoes"}"#);
+                }
+            }
+            30 => {
+                let (url, _, loading) = self.active_tab_summary();
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_permissions_load);
+                if url == "oni://permissoes" && saw && !loading {
+                    self.set_smoke_phase(31);
+                    self.eval_tab(
+                        "dom-perms-empty",
+                        "JSON.stringify({h1:(document.querySelector('h1')||{}).textContent||'',hasForm:!!document.getElementById('perm-form'),text:document.body.innerText})",
+                    );
+                }
+            }
+            31 => {
+                if let Some(result) = self.smoke_take_eval("dom-perms-empty") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let has_form = value.get("hasForm").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !h1.starts_with("Permiss") || !has_form || !text.contains("Nenhuma regra") {
+                        self.fail_smoke(&format!("página oni://permissoes inesperada: {value}"), 1);
+                    }
+                    self.set_smoke_phase(32);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"permissionSet","host":"Example.com","kind":"microfone","allowed":true}"#,
+                    );
+                }
+            }
+            32 => {
+                if since >= Duration::from_millis(700) {
+                    let decided = self
+                        .permissions
+                        .lock()
+                        .ok()
+                        .and_then(|store| store.decide("example.com", "microfone"));
+                    if decided != Some(true) {
+                        self.fail_smoke(&format!("permissionSet não persistiu: {decided:?}"), 1);
+                    }
+                    self.set_smoke_phase(33);
+                    self.eval_tab(
+                        "dom-perms-set",
+                        "JSON.stringify({text:document.body.innerText,decide:(window.__oni&&window.__oni.getState?1:1)})",
+                    );
+                }
+            }
+            33 => {
+                if let Some(result) = self.smoke_take_eval("dom-perms-set") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("example.com") || !text.contains("Permitido") {
+                        self.fail_smoke(&format!("regra não apareceu em oni://permissoes: {text}"), 1);
+                    }
+                    self.set_smoke_phase(34);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"permissionClear","host":"example.com","kind":"microfone"}"#,
+                    );
+                }
+            }
+            34 => {
+                if since >= Duration::from_millis(700) {
+                    let decided = self
+                        .permissions
+                        .lock()
+                        .ok()
+                        .and_then(|store| store.decide("example.com", "microfone"));
+                    if decided.is_some() {
+                        self.fail_smoke(&format!("permissionClear não removeu: {decided:?}"), 1);
+                    }
+                    self.set_smoke_phase(35);
+                    self.eval_tab(
+                        "dom-perms-cleared",
+                        "JSON.stringify({text:document.body.innerText})",
+                    );
+                }
+            }
+            35 => {
+                if let Some(result) = self.smoke_take_eval("dom-perms-cleared") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("Nenhuma regra") {
+                        self.fail_smoke(&format!("regra continuou após clear: {text}"), 1);
+                    }
+                    // Download real: nova aba em example.com, âncora com blob.
+                    self.set_smoke_phase(36);
+                    self.post_from_chrome(r#"{"type":"newTab"}"#);
+                }
+            }
+            36 => {
+                let (url, _, loading) = self.active_tab_summary();
+                if url == START_URL && !loading && since >= Duration::from_millis(600) {
+                    self.set_smoke_phase(37);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"https://example.com/"}"#);
+                }
+            }
+            37 => {
+                let (url, _, loading) = self.active_tab_summary();
+                if url.starts_with("https://example.com") && !loading && since >= Duration::from_millis(500) {
+                    self.set_smoke_phase(38);
+                    self.eval_tab(
+                        "download-click",
+                        "(function(){try{var blob=new Blob(['oni v2.4 download smoke'],{type:'text/plain'});var u=URL.createObjectURL(blob);var a=document.createElement('a');a.href=u;a.download='oni-smoke.txt';document.body.appendChild(a);a.click();setTimeout(function(){a.remove();URL.revokeObjectURL(u);},500);return JSON.stringify({clicked:true});}catch(e){return JSON.stringify({clicked:false,error:String(e)});}})()",
+                    );
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(&format!("example.com não carregou para o download (url={url:?}, loading={loading})"), 1);
+                }
+            }
+            38 => {
+                if let Some(result) = self.smoke_take_eval("download-click") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    if !value.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        self.fail_smoke(&format!("clique de download falhou: {value}"), 1);
+                    }
+                    self.set_smoke_phase(39);
+                }
+            }
+            39 => {
+                let failed = self
+                    .downloads
+                    .iter()
+                    .any(|r| r.filename.starts_with("oni-smoke") && r.state == "falhou");
+                let done = self
+                    .downloads
+                    .iter()
+                    .rev()
+                    .find(|r| r.filename.starts_with("oni-smoke") && r.state == "concluído")
+                    .cloned();
+                if failed {
+                    self.fail_smoke("download smoke falhou", 1);
+                } else if let Some(row) = done {
+                    let path = row.path.clone().unwrap_or_default();
+                    let ok = std::fs::read_to_string(&path)
+                        .map(|c| c.contains("oni v2.4 download smoke"))
+                        .unwrap_or(false);
+                    if !ok {
+                        self.fail_smoke(&format!("arquivo do download ausente/errado: {path:?}"), 1);
+                    }
+                    self.set_smoke_phase(40);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://downloads"}"#);
+                } else if since >= Duration::from_secs(20) {
+                    self.fail_smoke("download smoke não concluiu em 20s", 1);
+                }
+            }
+            40 => {
+                let (url, _, loading) = self.active_tab_summary();
+                if url == "oni://downloads" && !loading && since >= Duration::from_millis(600) {
+                    self.set_smoke_phase(41);
+                    self.eval_tab(
+                        "dom-downloads-list",
+                        "JSON.stringify({text:document.body.innerText})",
+                    );
+                }
+            }
+            41 => {
+                if let Some(result) = self.smoke_take_eval("dom-downloads-list") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("oni-smoke") || !text.contains("concluído") {
+                        self.fail_smoke(&format!("download não listado em oni://downloads: {text}"), 1);
+                    }
                     let title = self.active_tab_summary().1;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status
@@ -2245,6 +3311,7 @@ mod tests {
                 visited_at_ms: 1,
             }],
             downloads: Vec::new(),
+            permissions: Vec::new(),
         }));
         let response = internal_protocol_response("http://oni.version", &state);
         assert_eq!(response.status(), 200);
@@ -2309,5 +3376,131 @@ mod tests {
         assert!(!is_clearnet_http("about:blank"));
         assert!(!is_clearnet_http("javascript:alert(1)"));
         assert!(!is_clearnet_http("not a url"));
+    }
+
+    #[test]
+    fn zoom_steps_and_clamps() {
+        assert!((step_zoom(1.0, 1) - 1.1).abs() < 1e-9);
+        assert!((step_zoom(1.0, -1) - 0.9).abs() < 1e-9);
+        assert!((step_zoom(0.25, -1) - 0.25).abs() < 1e-9);
+        assert!((step_zoom(5.0, 1) - 5.0).abs() < 1e-9);
+        // Fora da tabela cai no nível mais próximo.
+        assert!((step_zoom(1.33, 1) - 1.5).abs() < 1e-9);
+        assert_eq!(zoom_percent(1.1), 110);
+        assert_eq!(zoom_percent(DEFAULT_ZOOM), 100);
+    }
+
+    #[test]
+    fn error_reason_and_url_builder() {
+        assert_eq!(error_reason_slug(13), "dns");
+        assert_eq!(error_reason_slug(12), "connect");
+        assert_eq!(error_reason_slug(7), "timeout");
+        assert_eq!(error_reason_slug(2), "cert");
+        assert_eq!(error_reason_slug(10), "reset");
+        assert_eq!(error_reason_slug(11), "offline");
+        assert_eq!(error_reason_slug(0), "other");
+        let url = error_page_url("https://example.com/search", "dns", 13);
+        assert!(url.starts_with("oni://error?"));
+        assert!(url.contains("reason=dns"));
+        assert!(url.contains("code=13"));
+        assert_eq!(
+            loadable_url(&url),
+            format!("http://oni.error{}", &url["oni://error".len()..])
+        );
+        let mut data = AboutData::default();
+        data.version = "2.4.0".into();
+        let html = oni_about::render_for_url(&url, &data);
+        assert!(html.contains("DNS"), "página de erro sem título de DNS");
+        assert!(html.contains("https://example.com/search"));
+        assert!(html.contains("Tentar novamente"));
+    }
+
+    #[test]
+    fn permission_kinds_map_to_stable_keys() {
+        assert_eq!(permission_kind_key(1), "microfone");
+        assert_eq!(permission_kind_key(2), "camera");
+        assert_eq!(permission_kind_key(3), "localizacao");
+        assert_eq!(permission_kind_key(4), "notificacoes");
+        assert_eq!(permission_kind_key(6), "area_de_transferencia");
+        assert_eq!(permission_kind_key(7), "downloads_automaticos");
+        assert_eq!(permission_kind_key(8), "arquivos");
+        assert_eq!(permission_kind_key(9), "outros");
+        assert_eq!(permission_kind_key(0), "outros");
+        for key in [
+            "microfone",
+            "camera",
+            "localizacao",
+            "notificacoes",
+            "area_de_transferencia",
+            "downloads_automaticos",
+            "arquivos",
+            "outros",
+        ] {
+            assert!(crate::permissions::KINDS.contains(&key));
+        }
+    }
+
+    #[test]
+    fn filename_sanitize_and_dedupe() {
+        assert_eq!(sanitize_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("C:\\Users\\x\\a<b>c:d\"e|f?g*h.txt"), "a_b_c_d_e_f_g_h.txt");
+        assert_eq!(sanitize_filename("   ...   "), "download");
+        assert_eq!(sanitize_filename(""), "download");
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_filename("lpt1"), "_lpt1");
+        assert_eq!(sanitize_filename("com0.txt"), "com0.txt");
+        let long = format!("{}.txt", "a".repeat(400));
+        let clean = sanitize_filename(&long);
+        assert!(clean.chars().count() <= 120);
+        assert!(clean.ends_with(".txt"));
+
+        let taken = ["report.pdf", "report (1).pdf"];
+        assert_eq!(unique_download_name("report.pdf", |c| taken.contains(&c)), "report (2).pdf");
+        assert_eq!(unique_download_name("fresh.pdf", |c| taken.contains(&c)), "fresh.pdf");
+    }
+
+    #[test]
+    fn download_destination_stays_inside_dir() {
+        let dir = std::env::temp_dir().join(format!("oni-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (name, path) = download_destination(&dir, "..\\..\\evil.txt");
+        assert_eq!(name, "evil.txt");
+        assert_eq!(path, dir.join("evil.txt"));
+        std::fs::write(&path, b"x").unwrap();
+        let (name2, path2) = download_destination(&dir, "evil.txt");
+        assert_eq!(name2, "evil (1).txt");
+        assert_eq!(path2, dir.join("evil (1).txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn about_state_includes_permissions_and_downloads() {
+        let state = AboutState {
+            version: "2.4.0".into(),
+            tor: TorStateView::Off,
+            proxy_port: Some(1),
+            route_all: false,
+            disable_quic: true,
+            disable_webrtc: true,
+            deny_device_permissions: true,
+            history: Vec::new(),
+            downloads: vec![DownloadRow {
+                filename: "a.txt".into(),
+                url: "https://example.com/a.txt".into(),
+                state: "concluído".into(),
+                path: Some("a.txt".into()),
+            }],
+            permissions: vec![PermissionRow {
+                host: "example.com".into(),
+                kind: "microfone".into(),
+                allowed: false,
+            }],
+        };
+        let data = state.to_data();
+        assert_eq!(data.permissions.len(), 1);
+        assert!(!data.permissions[0].allowed);
+        assert_eq!(data.downloads.len(), 1);
     }
 }

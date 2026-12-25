@@ -8,6 +8,7 @@
 
 mod app;
 mod ipc;
+mod permissions;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
