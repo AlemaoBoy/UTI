@@ -3177,6 +3177,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oni-about"
+version = "0.1.0"
+
+[[package]]
 name = "oni-config"
 version = "0.1.0"
 dependencies = [
@@ -3214,8 +3218,9 @@ dependencies = [
 
 [[package]]
 name = "oni-v2"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
+ "oni-about",
  "oni-config",
  "oni-netd",
  "oni-policy",

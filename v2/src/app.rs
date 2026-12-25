@@ -1,10 +1,12 @@
-//! Estado do navegador v2 (v2.2 — motor Tor sob demanda): abas, chrome,
-//! layout, proxy local do `oni-netd`, prompt "Endereço .onion — carregar motor
-//! Tor?", progresso do bootstrap e cancelamento sem tocar na rede.
+//! Estado do navegador v2 (v2.3 — páginas internas `oni://`): abas, chrome,
+//! layout, proxy local do `oni-netd`, `oni-about` servido por protocolo custom
+//! no workaround `http://oni.<page>`, motor Tor sob demanda e ações internas
+//! (navegar, buscar, ligar/desligar Tor, tudo pelo Tor, limpar histórico).
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -19,20 +21,27 @@ use wry::{
     WebViewBuilder,
 };
 
+use oni_about::{Data as AboutData, DownloadRow, HistoryRow, TorStateView};
 use oni_config::{ConfigStore, Settings};
 use oni_netd::{Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
 use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDecision};
 use oni_store::HistoryStore;
 
 use crate::ipc::{
-    self, ChromeRequest, ContentAction, DialogRequest, TabView, TorView, MAX_CHROME_IPC_BYTES,
-    MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
+    self, ChromeRequest, ContentAction, DialogRequest, InternalRequest, TabView, TorView,
+    MAX_CHROME_IPC_BYTES, MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
 };
 
 /// Altura lógica do webview de chrome (abas + barra de endereço).
 pub const CHROME_HEIGHT: f64 = 84.0;
-/// Página inicial da v2 (clearnet até a v2.3 introduzir `oni://start`).
-pub const START_URL: &str = "https://duckduckgo.com/";
+/// Versão exibida nas páginas internas (`oni://version`, rodapé).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Página inicial da v2 a partir da v2.3 (página interna local, sem rede).
+pub const START_URL: &str = "oni://start";
+/// Motor de busca padrão usado pelo formulário da aba inicial.
+pub const SEARCH_ENDPOINT: &str = "https://duckduckgo.com/";
+/// Máximo de entradas de histórico injetadas nas páginas internas.
+const ABOUT_HISTORY_CAP: usize = 200;
 
 /// Status depois de cancelar o prompt do Tor.
 pub const STATUS_TOR_CANCELLED_ONION: &str = "Acesso .onion cancelado — motor Tor não carregado";
@@ -71,6 +80,98 @@ pub fn is_clearnet_http(url: &str) -> bool {
     }
 }
 
+/// Converte a entrada do omnibox em resposta de política, aceitando `oni://` e
+/// os aliases `about:` antes da `oni-policy`.
+fn internal_input(raw: &str) -> Option<String> {
+    oni_about::parse_internal_input(raw)
+}
+
+/// URL carregável pelo WebView2 para um destino lógico: páginas internas
+/// viram o workaround `http://oni.<page>`; o resto segue como está.
+pub fn loadable_url(url: &str) -> String {
+    if let Some(canonical) = oni_about::canonicalize(url) {
+        if let Some(workaround) = oni_about::to_workaround_url(&canonical) {
+            return workaround;
+        }
+    }
+    url.to_string()
+}
+
+/// URL canônica guardada na aba: `oni://start` para páginas internas,
+/// `http://oni.<page>` também é normalizado para `oni://...`.
+pub fn canonical_tab_url(url: &str) -> String {
+    oni_about::canonicalize(url).unwrap_or_else(|| url.to_string())
+}
+
+/// URL de busca no motor padrão (DuckDuckGo) para o texto digitado.
+pub fn search_url(query: &str) -> String {
+    match Url::parse(SEARCH_ENDPOINT) {
+        Ok(mut url) => {
+            url.query_pairs_mut().append_pair("q", query.trim());
+            url.to_string()
+        }
+        Err(_) => format!("{SEARCH_ENDPOINT}?q={}", query.trim()),
+    }
+}
+
+/// Instantâneo compartilhado entre o app e o handler do protocolo `oni`
+/// (o handler roda em callback `'static`; o app atualiza o snapshot).
+#[derive(Debug, Clone)]
+pub struct AboutState {
+    pub version: String,
+    pub tor: TorStateView,
+    pub proxy_port: Option<u16>,
+    pub route_all: bool,
+    pub disable_quic: bool,
+    pub disable_webrtc: bool,
+    pub deny_device_permissions: bool,
+    pub history: Vec<HistoryRow>,
+    pub downloads: Vec<DownloadRow>,
+}
+
+impl AboutState {
+    pub fn to_data(&self) -> AboutData {
+        AboutData {
+            version: self.version.clone(),
+            tor_state: self.tor.clone(),
+            proxy_port: self.proxy_port,
+            route_clearnet_via_tor: self.route_all,
+            disable_quic: self.disable_quic,
+            disable_webrtc: self.disable_webrtc,
+            deny_device_permissions: self.deny_device_permissions,
+            history: self.history.clone(),
+            downloads: self.downloads.clone(),
+        }
+    }
+}
+
+/// Resposta HTTP do protocolo `oni` para uma requisição do WebView.
+/// Recebe a URI já revertida (`oni://<page>`) ou o workaround, renderiza via
+/// `oni_about` com o snapshot atual e devolve HTML com CSP estrita e no-store.
+pub fn internal_protocol_response(
+    uri: &str,
+    state: &Arc<Mutex<AboutState>>,
+) -> wry::http::Response<Cow<'static, [u8]>> {
+    let canonical = oni_about::canonicalize(uri).unwrap_or_else(|| "oni://notfound".to_string());
+    let data = state
+        .lock()
+        .map(|guard| guard.to_data())
+        .unwrap_or_default();
+    let body = oni_about::render_for_url(&canonical, &data);
+    wry::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("Content-Security-Policy", oni_about::CSP)
+        .body(Cow::Owned(body.into_bytes()))
+        .unwrap_or_else(|_| {
+            wry::http::Response::builder()
+                .status(500)
+                .body(Cow::Borrowed(&b"erro interno"[..]))
+                .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&b""[..])))
+        })
+}
+
 /// Decide se a navegação precisa do motor Tor pronto antes de sair.
 pub fn needs_tor(is_onion: bool, route_all_clearnet_via_tor: bool, is_clearnet_http: bool) -> bool {
     is_onion || (route_all_clearnet_via_tor && is_clearnet_http)
@@ -93,6 +194,9 @@ pub fn host_of(url: &str) -> String {
 /// esquema vira `http://<host>.onion/` (serviços onion costumam falar HTTP;
 /// `https://` explícito é preservado).
 pub fn normalize_browser_input(raw: &str) -> NavDecision {
+    if let Some(canonical) = internal_input(raw) {
+        return NavDecision::Navigate(canonical);
+    }
     match normalize_input(raw) {
         NavDecision::Navigate(url) if is_onion_url(&url) => {
             let trimmed = raw.trim();
@@ -291,6 +395,9 @@ pub struct Smoke {
     pub phase_since: Instant,
     pub saw_chrome_ipc: bool,
     pub saw_load_finished: bool,
+    pub saw_version_load: bool,
+    pub saw_tor_page_load: bool,
+    pub saw_history_load: bool,
     pub last_eval: Option<(String, String)>,
 }
 
@@ -303,6 +410,9 @@ impl Smoke {
             phase_since: now,
             saw_chrome_ipc: false,
             saw_load_finished: false,
+            saw_version_load: false,
+            saw_tor_page_load: false,
+            saw_history_load: false,
             last_eval: None,
         }
     }
@@ -382,6 +492,8 @@ pub struct App {
     tor_dont_ask: bool,
     tor_ready_flag: Arc<AtomicBool>,
     route_all_flag: Arc<AtomicBool>,
+    about_state: Arc<Mutex<AboutState>>,
+    about_history: Vec<HistoryRow>,
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -485,6 +597,33 @@ impl App {
             .map_err(|e| format!("chrome webview: {e}"))?;
 
         let history = HistoryStore::open(data_dir.join("history.jsonl")).ok();
+        let about_history: Vec<HistoryRow> = history
+            .as_ref()
+            .and_then(|store| store.entries().ok())
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .rev()
+                    .take(ABOUT_HISTORY_CAP)
+                    .map(|entry| HistoryRow {
+                        title: entry.title,
+                        url: entry.url,
+                        visited_at_ms: entry.visited_at_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let about_state = Arc::new(Mutex::new(AboutState {
+            version: VERSION.to_string(),
+            tor: TorStateView::Off,
+            proxy_port: Some(proxy_port),
+            route_all,
+            disable_quic: settings.privacy.disable_quic,
+            disable_webrtc: settings.privacy.disable_webrtc,
+            deny_device_permissions: settings.privacy.deny_device_permissions,
+            history: about_history.clone(),
+            downloads: Vec::new(),
+        }));
 
         let mut app = Self {
             window,
@@ -511,6 +650,8 @@ impl App {
             tor_dont_ask: false,
             tor_ready_flag: Arc::new(AtomicBool::new(false)),
             route_all_flag: Arc::new(AtomicBool::new(route_all)),
+            about_state,
+            about_history,
         };
         app.open_tab(&start_url, true);
         if let Some(url) = startup_tor_url {
@@ -658,6 +799,70 @@ impl App {
         }
     }
 
+    fn tor_about_view(&self) -> TorStateView {
+        match &self.tor_state {
+            TorState::Off => TorStateView::Off,
+            TorState::Starting { percent } => TorStateView::Starting { percent: *percent },
+            TorState::Ready => TorStateView::Ready,
+            TorState::Error(message) => TorStateView::Error(message.clone()),
+        }
+    }
+
+    /// Atualiza o snapshot usado pelo protocolo `oni` (config, Tor, histórico).
+    fn sync_about(&mut self) {
+        let settings = self.config.settings();
+        let tor = self.tor_about_view();
+        let Ok(mut guard) = self.about_state.lock() else {
+            return;
+        };
+        guard.version = VERSION.to_string();
+        guard.tor = tor;
+        guard.proxy_port = Some(self.proxy_port);
+        guard.route_all = settings.tor.route_clearnet_via_tor;
+        guard.disable_quic = settings.privacy.disable_quic;
+        guard.disable_webrtc = settings.privacy.disable_webrtc;
+        guard.deny_device_permissions = settings.privacy.deny_device_permissions;
+        guard.history = self.about_history.clone();
+    }
+
+    /// Reconstrói o instantâneo do histórico exibido nas páginas internas
+    /// (mais recente primeiro, limitado a `ABOUT_HISTORY_CAP`).
+    fn refresh_about_history(&mut self) {
+        self.about_history = self
+            .history
+            .as_ref()
+            .and_then(|store| store.entries().ok())
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .rev()
+                    .take(ABOUT_HISTORY_CAP)
+                    .map(|entry| HistoryRow {
+                        title: entry.title,
+                        url: entry.url,
+                        visited_at_ms: entry.visited_at_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.sync_about();
+    }
+
+    /// Recarrega a aba ativa se ela for uma página interna (para refletir
+    /// mudanças de estado feitas por IPC: Tor, tudo pelo Tor, histórico).
+    fn refresh_active_internal(&mut self) {
+        let Some(idx) = self.active_index() else {
+            return;
+        };
+        let tab = &self.tabs[idx];
+        if !tab.url.starts_with("oni://") {
+            return;
+        }
+        let id = tab.id;
+        let url = tab.url.clone();
+        self.load_in_tab(id, &url);
+    }
+
     /// Sobe o motor Tor (se ainda não estiver pronto/subindo) e mostra o progresso.
     fn start_tor(&mut self) {
         if matches!(self.tor_state, TorState::Ready | TorState::Starting { .. }) {
@@ -672,6 +877,8 @@ impl App {
             .map(|p| host_of(&p.url))
             .unwrap_or_default();
         let message = ipc::tor_progress_message(0);
+        self.sync_about();
+        self.refresh_active_internal();
         self.show_tor_progress(&host, 0, &message);
         self.status = message;
         self.push_state();
@@ -685,6 +892,8 @@ impl App {
         if matches!(self.dialog_mode, DialogMode::Progress | DialogMode::Error) {
             self.hide_dialog();
         }
+        self.sync_about();
+        self.refresh_active_internal();
         self.status = STATUS_TOR_OFF.to_string();
         self.push_state();
     }
@@ -692,6 +901,7 @@ impl App {
     fn handle_tor_state(&mut self, state: TorState) {
         self.tor_ready_flag.store(matches!(state, TorState::Ready), Ordering::Relaxed);
         self.tor_state = state.clone();
+        self.sync_about();
         let pending_host = self.pending_nav.as_ref().map(|p| host_of(&p.url));
         match state {
             TorState::Starting { percent } => {
@@ -722,6 +932,7 @@ impl App {
                 if self.dialog_mode == DialogMode::Progress {
                     self.hide_dialog();
                 }
+                self.refresh_active_internal();
             }
             TorState::Error(message) => {
                 let host = match &pending_host {
@@ -732,6 +943,7 @@ impl App {
                     self.show_tor_error(&host, &message);
                 }
                 self.status = format!("Falha no motor Tor: {message}");
+                self.refresh_active_internal();
             }
             TorState::Off => {
                 self.pending_nav = None;
@@ -739,6 +951,7 @@ impl App {
                     self.hide_dialog();
                 }
                 self.status = STATUS_TOR_OFF.to_string();
+                self.refresh_active_internal();
             }
         }
         self.push_state();
@@ -758,11 +971,17 @@ impl App {
         let deny_permissions = self.config.settings().privacy.deny_device_permissions;
         let tor_ready_flag = self.tor_ready_flag.clone();
         let route_all_flag = self.route_all_flag.clone();
+        let about_protocol = self.about_state.clone();
+        let load_url = loadable_url(url);
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            .with_url(url)
+            .with_url(load_url.as_str())
             .with_visible(false)
             .with_additional_browser_args(args)
+            .with_custom_protocol("oni".to_string(), move |_id, request| {
+                let uri = request.uri().to_string();
+                internal_protocol_response(&uri, &about_protocol)
+            })
             .with_permission_handler(move |kind| permission_response(deny_permissions, kind))
             .with_initialization_script(CONTENT_INIT_SCRIPT)
             .with_ipc_handler(move |req: Request<String>| {
@@ -775,6 +994,15 @@ impl App {
                 }
             })
             .with_navigation_handler(move |target: String| {
+                // Páginas internas (`oni://` ou workaround `http://oni.*`) são
+                // locais: nunca exigem Tor nem passam pela rede.
+                if let Some(canonical) = oni_about::canonicalize(&target) {
+                    let _ = p_nav.send_event(UserEvent::Navigating {
+                        tab_id: id,
+                        url: canonical,
+                    });
+                    return true;
+                }
                 let onion = is_onion_url(&target);
                 let http = is_clearnet_http(&target);
                 let route_all = route_all_flag.load(Ordering::Relaxed);
@@ -850,7 +1078,7 @@ impl App {
         self.tabs.push(Tab {
             id,
             title: String::new(),
-            url: url.to_string(),
+            url: canonical_tab_url(url),
             loading: true,
             webview,
         });
@@ -934,6 +1162,10 @@ impl App {
     /// Ponto único de decisão: clearnet direta segue; `.onion` (ou clearnet
     /// com "tudo pelo Tor") exige motor pronto, senão pergunta ou enfileira.
     fn request_navigation(&mut self, target: NavTarget, url: String) {
+        if let Some(canonical) = oni_about::canonicalize(&url) {
+            self.dispatch_navigation(target, &canonical);
+            return;
+        }
         let needs = needs_tor(
             is_onion_url(&url),
             self.route_all_flag.load(Ordering::Relaxed),
@@ -993,10 +1225,11 @@ impl App {
         self.status.clear();
         if let Some(idx) = self.active_index() {
             let tab = &mut self.tabs[idx];
+            let load_target = loadable_url(url);
             tab.loading = true;
-            tab.url = url.to_string();
+            tab.url = canonical_tab_url(url);
             tab.title.clear();
-            let _ = tab.webview.load_url(url);
+            let _ = tab.webview.load_url(&load_target);
             let _ = tab.webview.focus();
         }
         let _ = self
@@ -1123,6 +1356,55 @@ impl App {
         }
     }
 
+    /// Ações vindas das páginas internas (`oni://...`). Só chegam quando a aba
+    /// ativa é interna (validado em `handle_event`), então uma página externa
+    /// não consegue desligar o Tor, mudar rota ou limpar histórico.
+    fn handle_internal_request(&mut self, request: InternalRequest) {
+        match request {
+            InternalRequest::Navigate(url) => {
+                if let Some(canonical) = oni_about::canonicalize(&url) {
+                    self.request_navigation(NavTarget::Active, canonical);
+                }
+            }
+            InternalRequest::Search(query) => {
+                let url = search_url(&query);
+                self.request_navigation(NavTarget::Active, url);
+            }
+            InternalRequest::TorStart => match self.tor_state {
+                TorState::Off | TorState::Error(_) => self.start_tor(),
+                _ => {}
+            },
+            InternalRequest::TorStop => self.stop_tor(),
+            InternalRequest::SetRouteAll(enabled) => {
+                match self.config.update(|settings| {
+                    settings.tor.route_clearnet_via_tor = enabled;
+                }) {
+                    Ok(()) => {
+                        self.route_all_flag.store(enabled, Ordering::Relaxed);
+                        self.netd_handle.set_route_clearnet_via_tor(enabled);
+                        self.status.clear();
+                    }
+                    Err(err) => {
+                        self.status = format!("Falha ao salvar configuração: {err}");
+                    }
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::HistoryClear => {
+                if let Some(history) = self.history.as_mut() {
+                    let _ = history.clear();
+                }
+                self.about_history.clear();
+                self.sync_about();
+                self.refresh_active_internal();
+                self.status.clear();
+                self.push_state();
+            }
+        }
+    }
+
     fn handle_content_action(&mut self, action: ContentAction) {
         match action {
             ContentAction::FocusOmnibox => {
@@ -1142,12 +1424,16 @@ impl App {
     }
 
     fn handle_page_load(&mut self, tab_id: u64, phase: LoadPhase, url: String) {
+        let url = canonical_tab_url(&url);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
         if !url.is_empty() && url != "about:blank" {
-            tab.url = url.clone();
+            tab.url = url;
         }
+        let is_internal = tab.url.starts_with("oni://");
+        let tab_url = tab.url.clone();
+        let mut recorded = false;
         match phase {
             LoadPhase::Started => {
                 tab.loading = true;
@@ -1156,24 +1442,49 @@ impl App {
             LoadPhase::Finished => {
                 tab.loading = false;
                 let title = tab_title(tab);
-                if let Some(history) = self.history.as_mut() {
-                    let _ = history.append(&tab.url, &title, now_ms());
+                if !is_internal {
+                    if let Some(history) = self.history.as_mut() {
+                        let _ = history.append(&tab_url, &title, now_ms());
+                        recorded = true;
+                    }
                 }
                 if let Some(smoke) = self.smoke.as_mut() {
-                    if smoke.saw_chrome_ipc && tab.url.starts_with("https://example.com") {
+                    if smoke.saw_chrome_ipc && tab_url.starts_with("https://example.com") {
                         smoke.saw_load_finished = true;
+                    }
+                    if tab_url == "oni://version" {
+                        smoke.saw_version_load = true;
+                    } else if tab_url == "oni://tor" {
+                        smoke.saw_tor_page_load = true;
+                    } else if tab_url == "oni://history" {
+                        smoke.saw_history_load = true;
                     }
                 }
             }
         }
+        if recorded {
+            self.refresh_about_history();
+        }
         self.push_state();
     }
+
 
     pub fn handle_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::ChromeMsg(body) => self.handle_chrome_message(&body),
             UserEvent::ContentMsg { tab_id, body } => {
                 if Some(tab_id) == self.active {
+                    let is_internal_tab = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.url.starts_with("oni://"));
+                    if is_internal_tab {
+                        if let Some(request) = ipc::parse_internal_request(&body) {
+                            self.handle_internal_request(request);
+                            return;
+                        }
+                    }
                     if let Some(action) = ipc::parse_content_action(&body) {
                         self.handle_content_action(action);
                     }
@@ -1327,6 +1638,43 @@ impl App {
         }
     }
 
+    fn eval_tab(&mut self, tag: &str, script: &str) {
+        let proxy = self.proxy.clone();
+        let tag = tag.to_string();
+        let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) else {
+            eprintln!("[smoke] aba ativa não existe para eval");
+            return;
+        };
+        if let Err(err) = tab.webview.evaluate_script_with_callback(script, move |value| {
+            let _ = proxy.send_event(UserEvent::Eval {
+                tag: tag.clone(),
+                value,
+            });
+        }) {
+            eprintln!("[smoke] evaluate_script_with_callback (aba) falhou: {err}");
+        }
+    }
+
+    fn post_from_tab(&mut self, message: &str) {
+        let script = format!(
+            "window.ipc && window.ipc.postMessage({});",
+            serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        if let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) {
+            if let Err(err) = tab.webview.evaluate_script(&script) {
+                eprintln!("[smoke] evaluate_script (aba) falhou: {err}");
+            }
+        }
+    }
+
+    fn active_tab_summary(&self) -> (String, String, bool) {
+        self.tabs
+            .iter()
+            .find(|t| Some(t.id) == self.active)
+            .map(|t| (t.url.clone(), tab_title(t), t.loading))
+            .unwrap_or_default()
+    }
+
     fn fail_smoke(&mut self, reason: &str, code: i32) -> ! {
         let (phase, ipc, loaded) = self
             .smoke
@@ -1361,14 +1709,30 @@ impl App {
         };
         let phase = smoke.phase;
         let since = smoke.phase_since.elapsed();
-        if smoke.started.elapsed() > Duration::from_secs(75) {
-            self.fail_smoke("timeout de 75s", 1);
+        if smoke.started.elapsed() > Duration::from_secs(95) {
+            self.fail_smoke("timeout de 95s", 1);
         }
         match phase {
             0 => {
-                if since >= Duration::from_millis(2500) {
+                // A aba inicial agora é a página interna `oni://start`.
+                let (url, title, loading) = self.active_tab_summary();
+                let start_ready = url == START_URL && !loading && !title.is_empty();
+                if start_ready && since >= Duration::from_millis(1500) {
+                    if title != "Início — oni" {
+                        self.fail_smoke(
+                            &format!("título inesperado na aba inicial: {title:?}"),
+                            1,
+                        );
+                    }
                     self.set_smoke_phase(1);
                     self.post_from_chrome(r#"{"type":"navigate","url":"https://example.com/"}"#);
+                } else if since >= Duration::from_secs(12) {
+                    self.fail_smoke(
+                        &format!(
+                            "aba inicial interna não carregou (url={url:?}, title={title:?}, loading={loading})"
+                        ),
+                        1,
+                    );
                 }
             }
             1 => {
@@ -1558,14 +1922,132 @@ impl App {
                     if matches!(self.tor_state, TorState::Ready) {
                         self.fail_smoke("motor Tor ficou pronto após cancelar", 1);
                     }
-                    let title = self
-                        .tabs
-                        .iter()
-                        .find(|t| Some(t.id) == self.active)
-                        .map(tab_title)
-                        .unwrap_or_default();
+                    // v2.3: navegação para página interna pelo omnibox.
+                    self.set_smoke_phase(14);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://version"}"#);
+                }
+            }
+            14 => {
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_version_load);
+                let (_, _, loading) = self.active_tab_summary();
+                if saw && !loading {
+                    self.set_smoke_phase(15);
+                    self.eval_chrome(
+                        "state-version",
+                        "JSON.stringify(window.__oni && window.__oni.getState ? window.__oni.getState() : null)",
+                    );
+                }
+            }
+            15 => {
+                if let Some(result) = self.smoke_take_eval("state-version") {
+                    match result.and_then(|value| {
+                        let raw = serde_json::to_string(&value).unwrap_or_default();
+                        check_state(&raw, 1, 1, Some("oni://version"))
+                    }) {
+                        Ok(()) => {
+                            self.set_smoke_phase(16);
+                            self.eval_tab(
+                                "dom-version",
+                                "JSON.stringify({title: document.title, h1: (document.querySelector('h1') || {}).textContent || '', ver: (document.querySelector('.version-number') || {}).textContent || '', href: location.href})",
+                            );
+                        }
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    }
+                }
+            }
+            16 => {
+                if let Some(result) = self.smoke_take_eval("dom-version") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let ver = value.get("ver").and_then(|v| v.as_str()).unwrap_or("");
+                    let href = value.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    if h1 != "Versão" || !ver.contains(VERSION) || !href.starts_with("http://oni.version") {
+                        self.fail_smoke(&format!("página oni://version inesperada: {value}"), 1);
+                    }
+                    // Ação interna real via IPC do conteúdo (navigate).
+                    self.set_smoke_phase(17);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"navigate","url":"oni://tor"}"#,
+                    );
+                }
+            }
+            17 => {
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_tor_page_load);
+                let (_, _, loading) = self.active_tab_summary();
+                if saw && !loading {
+                    self.set_smoke_phase(18);
+                    self.eval_chrome(
+                        "state-tor",
+                        "JSON.stringify(window.__oni && window.__oni.getState ? window.__oni.getState() : null)",
+                    );
+                }
+            }
+            18 => {
+                if let Some(result) = self.smoke_take_eval("state-tor") {
+                    match result.and_then(|value| {
+                        let raw = serde_json::to_string(&value).unwrap_or_default();
+                        check_state(&raw, 1, 1, Some("oni://tor"))
+                    }) {
+                        Ok(()) => {
+                            self.set_smoke_phase(19);
+                            self.eval_tab(
+                                "dom-tor",
+                                "JSON.stringify({h1: (document.querySelector('h1') || {}).textContent || '', hasRoute: document.body.innerText.indexOf('tudo pelo Tor') !== -1, href: location.href})",
+                            );
+                        }
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    }
+                }
+            }
+            19 => {
+                if let Some(result) = self.smoke_take_eval("dom-tor") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let has_route = value.get("hasRoute").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let href = value.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    if h1 != "Motor Tor" || !has_route || !href.starts_with("http://oni.tor") {
+                        self.fail_smoke(&format!("página oni://tor inesperada: {value}"), 1);
+                    }
+                    self.set_smoke_phase(20);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"navigate","url":"oni://history"}"#,
+                    );
+                }
+            }
+            20 => {
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_history_load);
+                let (_, _, loading) = self.active_tab_summary();
+                if saw && !loading {
+                    self.set_smoke_phase(21);
+                    self.eval_tab(
+                        "dom-history",
+                        "JSON.stringify({h1: (document.querySelector('h1') || {}).textContent || '', text: document.body.innerText})",
+                    );
+                }
+            }
+            21 => {
+                if let Some(result) = self.smoke_take_eval("dom-history") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if h1 != "Histórico" || !text.contains("example.com") {
+                        self.fail_smoke(
+                            &format!("página oni://history sem a visita a example.com: h1={h1:?}"),
+                            1,
+                        );
+                    }
+                    let title = self.active_tab_summary().1;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status
@@ -1708,6 +2190,90 @@ mod tests {
             normalize_browser_input("javascript:alert(1)"),
             NavDecision::Blocked(_)
         ));
+    }
+
+    #[test]
+    fn internal_inputs_normalize_before_policy() {
+        assert_eq!(
+            normalize_browser_input("oni://version"),
+            NavDecision::Navigate("oni://version".into())
+        );
+        assert_eq!(
+            normalize_browser_input(" about:tor "),
+            NavDecision::Navigate("oni://tor".into())
+        );
+        assert_eq!(
+            normalize_browser_input("oni://desconhecido"),
+            NavDecision::Navigate("oni://notfound".into())
+        );
+    }
+
+    #[test]
+    fn internal_urls_map_to_workaround_and_canonical_back() {
+        assert_eq!(loadable_url("oni://start"), "http://oni.start");
+        assert_eq!(loadable_url("https://example.com/"), "https://example.com/");
+        assert_eq!(canonical_tab_url("http://oni.version"), "oni://version");
+        assert_eq!(
+            canonical_tab_url("http://oni.start.evil.com/"),
+            "oni://notfound"
+        );
+        assert_eq!(
+            canonical_tab_url("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(canonical_tab_url("http://onion.com/"), "http://onion.com/");
+    }
+
+    #[test]
+    fn search_url_encodes_query() {
+        assert_eq!(search_url("oni tor"), "https://duckduckgo.com/?q=oni+tor");
+    }
+
+    #[test]
+    fn internal_protocol_response_renders_html_with_csp() {
+        let state = Arc::new(Mutex::new(AboutState {
+            version: "9.9.9".into(),
+            tor: TorStateView::Off,
+            proxy_port: Some(4444),
+            route_all: false,
+            disable_quic: true,
+            disable_webrtc: true,
+            deny_device_permissions: true,
+            history: vec![HistoryRow {
+                title: "Example".into(),
+                url: "https://example.com/".into(),
+                visited_at_ms: 1,
+            }],
+            downloads: Vec::new(),
+        }));
+        let response = internal_protocol_response("http://oni.version", &state);
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(response.headers().get("Content-Security-Policy").is_some());
+        assert_eq!(
+            response
+                .headers()
+                .get("Cache-Control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body = String::from_utf8(response.body().to_vec()).unwrap();
+        assert!(body.contains("9.9.9"));
+        assert!(body.contains("<h1>Versão</h1>"));
+
+        let hist = internal_protocol_response("oni://history", &state);
+        let body = String::from_utf8(hist.body().to_vec()).unwrap();
+        assert!(body.contains("example.com"));
+
+        let missing = internal_protocol_response("http://oni.nada", &state);
+        let body = String::from_utf8(missing.body().to_vec()).unwrap();
+        assert!(body.contains("não encontrada"));
     }
 
     #[test]

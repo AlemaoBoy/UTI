@@ -12,7 +12,7 @@ mod pages;
 #[cfg(test)]
 mod tests;
 
-pub use pages::render;
+pub use pages::{render, CSP};
 
 /// Scheme used by internal pages.
 pub const ONI_SCHEME: &str = "oni";

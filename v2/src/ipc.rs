@@ -127,6 +127,58 @@ pub fn parse_content_action(body: &str) -> Option<ContentAction> {
     }
 }
 
+/// Pedido vindo de uma página interna (`oni://...`) via
+/// `{"type":"internal","action":"..."}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InternalRequest {
+    /// Navegação para outra página interna (`oni://...` ou alias `about:`).
+    Navigate(String),
+    /// Busca no motor padrão (texto digitado no formulário da aba inicial).
+    Search(String),
+    TorStart,
+    TorStop,
+    SetRouteAll(bool),
+    HistoryClear,
+}
+
+/// Parse de mensagens `type: "internal"` emitidas pelas páginas do `oni-about`.
+/// Entrada inválida, ação desconhecida ou acima do teto -> `None`.
+pub fn parse_internal_request(body: &str) -> Option<InternalRequest> {
+    if body.len() > MAX_CONTENT_IPC_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("type")?.as_str()? != "internal" {
+        return None;
+    }
+    match value.get("action")?.as_str()? {
+        "navigate" => {
+            let url = value.get("url")?.as_str()?;
+            if url.is_empty() || url.len() > 512 || url.chars().any(|c| c.is_ascii_control()) {
+                return None;
+            }
+            Some(InternalRequest::Navigate(url.to_string()))
+        }
+        "search" => {
+            let query = value.get("query")?.as_str()?.trim();
+            if query.is_empty()
+                || query.chars().count() > 512
+                || query.chars().any(|c| c.is_ascii_control())
+            {
+                return None;
+            }
+            Some(InternalRequest::Search(query.to_string()))
+        }
+        "torStart" => Some(InternalRequest::TorStart),
+        "torStop" => Some(InternalRequest::TorStop),
+        "setRouteAll" => Some(InternalRequest::SetRouteAll(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "historyClear" => Some(InternalRequest::HistoryClear),
+        _ => None,
+    }
+}
+
 /// Estado de uma aba como o chrome o desenha.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabView {
@@ -349,6 +401,73 @@ mod tests {
             " ".repeat(MAX_CONTENT_IPC_BYTES)
         );
         assert_eq!(parse_content_action(&padded), None);
+    }
+
+    #[test]
+    fn parses_internal_requests() {
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"navigate","url":"oni://version"}"#),
+            Some(InternalRequest::Navigate("oni://version".into()))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"search","query":"  oni tor  "}"#),
+            Some(InternalRequest::Search("oni tor".into()))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"torStart"}"#),
+            Some(InternalRequest::TorStart)
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"torStop"}"#),
+            Some(InternalRequest::TorStop)
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"setRouteAll","enabled":true}"#),
+            Some(InternalRequest::SetRouteAll(true))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"setRouteAll","enabled":false}"#),
+            Some(InternalRequest::SetRouteAll(false))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"historyClear"}"#),
+            Some(InternalRequest::HistoryClear)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_internal_requests() {
+        assert_eq!(parse_internal_request(r#"{"type":"shortcut","action":"navigate","url":"oni://start"}"#), None);
+        assert_eq!(parse_internal_request(r#"{"type":"internal","action":"eval"}"#), None);
+        assert_eq!(parse_internal_request(r#"{"type":"internal","action":"navigate"}"#), None);
+        assert_eq!(parse_internal_request(r#"{"type":"internal","action":"navigate","url":""}"#), None);
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"navigate","url":"oni://x\u0000y"}"#),
+            None
+        );
+        assert_eq!(parse_internal_request(r#"{"type":"internal","action":"search","query":"   "}"#), None);
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"search","query":"a\u000ab"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"setRouteAll","enabled":"yes"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"setRouteAll"}"#),
+            None
+        );
+        let long = format!(
+            r#"{{"type":"internal","action":"search","query":"{}"}}"#,
+            "a".repeat(520)
+        );
+        assert_eq!(parse_internal_request(&long), None);
+        let padded = format!(
+            r#"{{"type":"internal","action":"historyClear"}}{}"#,
+            " ".repeat(MAX_CONTENT_IPC_BYTES)
+        );
+        assert_eq!(parse_internal_request(&padded), None);
     }
 
     #[test]

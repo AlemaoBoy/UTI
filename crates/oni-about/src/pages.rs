@@ -3,7 +3,7 @@
 use crate::{Data, HistoryRow, Page, TorStateView};
 
 /// Content-Security-Policy applied to every internal page.
-pub(crate) const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+pub const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
 
 const CSS: &str = r#"
 :root {

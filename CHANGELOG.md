@@ -4,6 +4,37 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.3] — 2026-12-25 — Páginas internas `about:`/`oni://` e aba inicial
+
+### Adicionado
+- Protocolo `oni` nos webviews de aba via workaround do wry
+  (`http://oni.<page>` → `oni://<page>`): páginas do `oni-about` renderizadas
+  localmente com CSP estrita e `Cache-Control: no-store`, sem rede e sem exigir
+  Tor mesmo com "tudo pelo Tor" ligado.
+- Página inicial padrão `oni://start` (sem rede) com formulário de busca
+  (DuckDuckGo) e navegação para as demais páginas internas (`version`,
+  `licenses`, `tor`, `leak`, `history`, `downloads`, `notfound`).
+- Omnibox aceita `oni://...` e aliases `about:` (`version`, `licenses`, `tor`,
+  `leak`, `history`, `downloads`, `start`/`newtab`/`home`/`blank`); a aba guarda
+  e exibe a URL canônica `oni://...`.
+- IPC interno das páginas (`{"type":"internal","action":...}`): `navigate`,
+  `search`, `torStart`, `torStop`, `setRouteAll` (persiste em `oni-config` e
+  atualiza o roteamento do `oni-netd`), `historyClear` (limpa o histórico em
+  disco e o instantâneo das páginas). Só é aceito da aba ativa quando ela é
+  interna; páginas externas não conseguem disparar ações internas.
+- Instantâneo (`AboutState`) atualizado a cada mudança de estado do Tor, de
+  configuração ou de histórico; páginas internas abertas refletem o novo estado.
+- Histórico não registra páginas internas; visitas clearnet continuam sendo
+  gravadas e aparecem em `oni://history` (mais recentes primeiro, até 200).
+- Indicador de segurança do omnibox trata `oni://` como origem segura.
+- `--smoke` estendido: aba inicial `oni://start` carrega com título próprio;
+  navegação `oni://version` pelo omnibox; IPC interno real navega para
+  `oni://tor` e `oni://history`; conteúdo e título de cada página conferidos.
+
+### Alterado
+- `oni-about` exporta `CSP` para reutilização pelo host.
+- `v2/Cargo.toml` 2.3.0; nova dependência local `oni-about`.
+
 ## [v2.2] — 2026-12-25 — Motor Tor sob demanda
 
 ### Adicionado
