@@ -154,6 +154,42 @@ Navegador desktop focado em privacidade e anonimato via Tor, com análise de sit
 
 Detalhado em §3. Aplica-se aos três caminhos: auditoria automática `.onion` (RF-06), botão manual (RF-06) e scanner de dados sensíveis (RF-05) — inclusive em sites normais escaneados manualmente.
 
+### RF-13 — Integração nativa de IA
+
+**Escopo**
+- Camada unificada de provedores em Rust (Adapter Pattern): `trait AiProvider` com
+  *streaming* (SSE) e *tool calling*, permitindo alternar entre modelos sem duplicar
+  código. Provedores iniciais:
+  - **DeepSeek** (endpoint compatível com OpenAI `/v1/chat/completions`, configurável
+    para endpoint local): tarefas pesadas, automações longas e experimentos livres.
+  - **OpenAI GPT** e **Anthropic Claude** (APIs oficiais): tarefas de raciocínio fino
+    ou análise visual, selecionados no painel lateral (cota preservada).
+- Painel lateral de IA no navegador com seletor de provedor/modelo, histórico local da
+  conversa (cifrado no vault) e indicador de provedor ativo.
+- **Contexto da página:** extração de DOM e texto real (texto limpo, seleção), logs de
+  rede/console capturados na aba, e **screenshot da viewport** em base64 para modelos
+  multimodais.
+- Botão **"Enviar contexto atual para a IA"**: empacota texto limpo da página + logs
+  capturados + screenshot no prompt ativo.
+- **Tool calling / ações:** ferramentas nativas expostas ao modelo (navegar, abrir aba,
+  ler página, rolar, preencher, clicar, capturar tela). Ações sensíveis/destrutivas
+  exigem confirmação explícita do usuário.
+- **Injeção de ações no nível do motor:** além de JS na página, simular mouse/teclado no
+  nível da janela/sistema (Win32) para sites que detectam eventos sintéticos
+  (`isTrusted: false`).
+- **Segredos e privacidade:** chaves de API nunca no binário, nunca em logs, nunca em
+  texto claro no disco (vault cifrado / keystore do SO). Nenhuma chamada a provedor de
+  IA sem ação explícita do usuário; aviso antes de enviar contexto de `.onion` a
+  provedor externo (o contexto sai pela rota de rede configurada — clearnet direto ou
+  Tor conforme o modo ativo).
+
+**Aceite**
+- Alternar provedor/modelo no painel sem duplicar código; streaming aparece token a
+  token; tool calling executa ferramenta permitida com confirmação quando sensível.
+- Texto limpo da página + logs + screenshot são anexados ao prompt pelo botão.
+- Nenhuma chave aparece em texto claro no disco, no binário ou nos logs.
+- Ações nativas de mouse/teclado geram eventos confiáveis no alvo.
+
 ## 2.1 Requisitos não funcionais (RNF)
 
 - **RNF-01 Desempenho:** orçamento §4; benchmarks em CI; sem regressão silenciosa.
@@ -278,9 +314,11 @@ memória privada da árvore de processos (`Win32_Process` por `ParentProcessId`)
 | D-08 | Retenção/backup | padrões e prazos | definir por tipo de dado |
 | D-09 | Motor Tor na v2 | subir no boot × sob demanda com prompt em `.onion` | Arti sob demanda + proxy local do `oni-netd` na v2; Tor-first fail-closed no boot na v3 (`docs/roadmap-v2.md` §1) |
 | D-10 | Adblock | uBO embutido (Gecko) × engine própria × híbrido | v2: engine própria na rede via proxy; v3: decidir uBO assinado × nativa cosmética |
+| D-11 | Integração de IA | painel lateral nativo com adapter multi-provedor × extensão | v2: adapter Rust (`AiProvider`) + painel lateral; DeepSeek/GPT/Claude; chaves no cofre; contexto DOM+logs+screenshot; tool calling e input nativo (RF-13) |
 
 ## 7. Documentos relacionados
 
 - `docs/roadmap-v2.md` — prioridades, etapas, ideias salvas e roadmap v2+.
+- `docs/versoes.md` — esquema de versionamento (v2.1 … v2.9, v3, v3.1 …) e o que entra em cada versão.
 - `docs/arquitetura.md` — arquitetura de referência.
 - `docs/site.md` — plano do site público do projeto.

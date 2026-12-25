@@ -1,0 +1,7 @@
+[package]
+name = "oni-about"
+version = "0.1.0"
+edition = "2021"
+description = "Internal oni:// pages router and self-contained HTML renderer for the oni browser"
+
+[dependencies]

@@ -104,6 +104,7 @@ ou estender a engine própria com cosmético/scriptlets nativos do Gecko.
 | Fase C | **Vault cifrado + retenção/wipe** (Argon2id + XChaCha20-Poly1305; chaves no keystore do SO) | Pré-requisito de auditoria, scanner, achados e histórico sensível | M |
 | Fase C | **Scanner de dados sensíveis + classificação `Normal`/`CRITICO`** | Diferencial do produto (RF-05/RF-12) | M |
 | Fase C | **Auditoria ativa console/rede/DOM** (auto em `.onion`, botão manual em clearnet, caps, visualizador/export) | Diferencial do produto (RF-06) | M–G |
+| Fase B | **Integração nativa de IA** (RF-13) | Painel lateral + `trait AiProvider` (streaming SSE + tool calling) para DeepSeek, GPT e Claude; contexto DOM/texto/logs/screenshot; botão "Enviar contexto atual para a IA"; ferramentas nativas com confirmação; input nativo (Win32) para eventos confiáveis; chaves só no vault/keystore. Dois incrementos: v2.7 (núcleo: adapter + painel + texto/logs) e v2.8 (screenshot + tool calling + input nativo) | G |
 | Fase B/C | **Download de vídeo** (mp4/webm, HLS; DASH depois; sem DRM) | RF-04; o sniffer depende de captura de tráfego — mais fácil no Gecko; no WebView2 exige spike via CDP | G |
 | Antes da v3 | **Decisão de engine + toolchain Gecko (MSVC/clang/Node)** | Bloqueio de ambiente: este PC não tem VS Build Tools; sem isso não compila Gecko/Tor Browser | M |
 | Fase D | **Updates assinados, instalador, licenças (MPL do Gecko, MIT/Apache do Arti), ativação/ofuscação leve** | RF-09/RF-10; distribuição fechada | M–G |
@@ -115,48 +116,61 @@ D-07 e D-08 em `docs/requisitos.md` §6.
 
 ## 4. Roadmap unificado (ordem sugerida)
 
-### Fase A — v2.0: fundação + Tor sob demanda
+### Fase A — v2.1–v2.4: fundação, Tor sob demanda e páginas internas
 
-1. Segurança base: proxy local fail-closed + IPC/CSP/permissões + config store.
-2. `oni-netd` + Arti sob demanda + prompt "Carregar motor Tor?" + status/bootstrap +
-   flags anti-vazamento no WebView2.
-3. `about:`/`oni://`: versão, licenças, estado do Tor, diagnóstico de vazamento.
-4. Aba/janela inicial.
-5. Funcionalidades padrão essenciais: histórico UI, downloads, achar na página, zoom,
-   páginas de erro, permissões de site.
+1. **v2.1** Segurança base: proxy local fail-closed + IPC/CSP/permissões + config store.
+2. **v2.2** `oni-netd` + Arti sob demanda + prompt "Carregar motor Tor?" + status/bootstrap
+   + flags anti-vazamento no WebView2.
+3. **v2.3** `about:`/`oni://`: versão, licenças, estado do Tor, diagnóstico de vazamento
+   + aba/janela inicial.
+4. **v2.4** Funcionalidades padrão essenciais: histórico UI, downloads, achar na página,
+   zoom, páginas de erro, permissões de site.
 
 Aceite: `.onion` v3 real carrega via Tor; clearnet normal; sem Tor, `.onion` é recusado
 sem DNS; leak test básico verde; smoke E2E atualizado.
 
-### Fase B — v2.1: privacidade e utilidade
+> Numeração de versões e tags: `docs/versoes.md`. Ao concluir cada etapa, commitar na
+> branch `v2` e criar a tag anotada `vX.Y` correspondente.
 
-6. Adblock próprio na camada de rede (proxy): listas EasyList/uBO, allowlist, contador,
-   atualização via Tor.
-7. Menu de configurações com as opções que já existem.
-8. Anti-tracking base e proteções convencionais (permissões, cookies de terceiros,
-   referrer, HTTPS-Only, WebRTC/QUIC/DNS).
-9. Funcionalidades padrão restantes (favoritos, sessão, menu de contexto, impressão).
-10. Download de vídeo (mp4/webm + HLS): spike via CDP ou adiar para o Gecko.
+### Fase B — v2.5–v2.8: privacidade, utilidade e IA
 
-### Fase C — v2.2: diferenciais de segurança
+6. **v2.5** Adblock próprio na camada de rede (proxy): listas EasyList/uBO, allowlist,
+   contador, atualização via Tor.
+7. **v2.6** Menu de configurações com as opções que já existem + anti-tracking base e
+   proteções convencionais (permissões, cookies de terceiros, referrer, HTTPS-Only,
+   WebRTC/QUIC/DNS).
+8. **v2.7** Integração nativa de IA — núcleo: crate `oni-ai` com `trait AiProvider`
+   (streaming SSE + tool calling), adaptadores DeepSeek (endpoint compatível OpenAI,
+   configurável para local), OpenAI GPT e Anthropic Claude; painel lateral com seletor
+   de provedor/modelo; chaves cifradas no vault/keystore; contexto de texto limpo da
+   página + logs de rede/console + botão "Enviar contexto atual para a IA".
+9. **v2.8** Integração nativa de IA — contexto e ações: screenshot da viewport em
+   base64 (multimodal), tool calling com ferramentas nativas (navegar, abrir aba, ler,
+   rolar, preencher, clicar, capturar) com confirmação para ações sensíveis; injeção
+   nativa de mouse/teclado (Win32) para eventos confiáveis; download de vídeo
+   (mp4/webm + HLS) como spike via CDP ou adiado para o Gecko.
 
-11. Vault cifrado + retenção/wipe.
-12. Scanner de dados sensíveis + classificação `Normal`/`CRITICO`.
-13. Auditoria ativa (auto `.onion` + botão manual) + visualizador/export HTML/JSON.
+### Fase C — v2.9–v3.1: diferenciais de segurança
+
+10. **v2.9** Vault cifrado + retenção/wipe.
+11. **v3.0** Scanner de dados sensíveis + classificação `Normal`/`CRITICO`.
+12. **v3.1** Auditoria ativa (auto `.onion` + botão manual) + visualizador/export
+    HTML/JSON.
 
 Motor de regras, vault e classificação como crates Rust independentes de engine, para
 reaproveitar no Gecko.
 
-### Fase D — v3.0: Gecko + Arti (produto)
+### Fase D — v3.2+: Gecko + Arti (produto)
 
-14. Resolver toolchain (MSVC/clang/Node) + spike Gecko/Tor Browser (abrir `.onion`,
-    carregar `.xpi`, captura via DevTools, baseline de RAM/startup).
-15. Gecko + Arti fail-closed no boot, proxy/DNS remoto, WebExtensions.
-16. uBO assinado embutido (sem modificar; manter avisos GPL-3.0) ou engine nativa
-    cosmética + scriptlets.
-17. Anti-fingerprint, isolamento por origem, circuitos por aba/site, modos
+13. **v3.2** Resolver toolchain (MSVC/clang/Node) + spike Gecko/Tor Browser (abrir
+    `.onion`, carregar `.xpi`, captura via DevTools, baseline de RAM/startup).
+14. **v3.3** Gecko + Arti fail-closed no boot, proxy/DNS remoto, WebExtensions.
+15. **v3.4** uBO assinado embutido (sem modificar; manter avisos GPL-3.0) ou engine
+    nativa cosmética + scriptlets.
+16. **v3.5** Anti-fingerprint, isolamento por origem, circuitos por aba/site, modos
     Standard/Safer/Safest, letterboxing.
-18. Updates assinados, instalador, licenças, ativação/ofuscação leve, site público.
+17. **v3.6** Updates assinados, instalador, licenças, ativação/ofuscação leve, site
+    público.
 
 ## 5. Decisões pendentes (novas)
 
@@ -164,6 +178,7 @@ reaproveitar no Gecko.
 |---|---|---|---|
 | D-09 | Motor Tor na v2 | subir no boot × sob demanda com prompt em `.onion` | v2: Arti sob demanda + proxy local do `oni-netd`; v3: Tor-first fail-closed no boot |
 | D-10 | Adblock | uBO embutido (Gecko) × engine própria × híbrido | v2: engine própria na rede via proxy; v3: decidir uBO assinado × nativa cosmética |
+| D-11 | Integração de IA | painel lateral nativo com adapter multi-provedor × extensão | v2: adapter Rust `AiProvider` (SSE + tool calling) + painel lateral; DeepSeek/GPT/Claude; chaves no cofre; contexto DOM+logs+screenshot; input nativo |
 
 ## 6. Legenda de esforço
 

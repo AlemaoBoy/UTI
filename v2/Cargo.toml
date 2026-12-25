@@ -1,0 +1,22 @@
+[package]
+name = "oni-v2"
+version = "2.1.0"
+edition = "2021"
+description = "oni browser v2 — WebView2 lab shell with local SOCKS5 proxy, on-demand Arti Tor, internal pages and native AI"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+url = "2"
+serde_json = "1"
+oni-policy = { path = "../crates/oni-policy" }
+oni-store = { path = "../crates/oni-store" }
+oni-config = { path = "../crates/oni-config" }
+oni-netd = { path = "../crates/oni-netd" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"
+codegen-units = 1

@@ -1,0 +1,371 @@
+use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Diretório temporário exclusivo deste teste; removido no `Drop`.
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "oni-config-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&path);
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn file(&self) -> PathBuf {
+        self.path.join("settings.json")
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn bak_path(path: &Path) -> PathBuf {
+    sibling(path, ".bak")
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    sibling(path, ".tmp")
+}
+
+fn read_settings(path: &Path) -> Settings {
+    let bytes = fs::read(path).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn defaults_are_the_documented_values() {
+    let settings = Settings::default();
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(settings.schema_version, SCHEMA_VERSION);
+    assert!(!settings.tor.route_clearnet_via_tor);
+    assert!(settings.privacy.disable_quic);
+    assert!(settings.privacy.disable_webrtc);
+    assert!(settings.privacy.deny_device_permissions);
+    settings.validate().unwrap();
+}
+
+#[test]
+fn open_missing_writes_defaults_and_reopen_preserves() {
+    let root = TempRoot::new("open-missing");
+    let path = root.file();
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(store.path(), path.as_path());
+    assert_eq!(store.settings(), &Settings::default());
+    assert!(path.is_file());
+
+    let raw = read_json(&path);
+    assert_eq!(raw["schema_version"], serde_json::json!(SCHEMA_VERSION));
+    assert_eq!(raw["tor"]["route_clearnet_via_tor"], serde_json::json!(false));
+    assert_eq!(raw["privacy"]["disable_quic"], serde_json::json!(true));
+    assert_eq!(raw["privacy"]["disable_webrtc"], serde_json::json!(true));
+    assert_eq!(
+        raw["privacy"]["deny_device_permissions"],
+        serde_json::json!(true)
+    );
+    assert!(!bak_path(&path).exists());
+    assert!(!tmp_path(&path).exists());
+
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings(), &Settings::default());
+    assert_eq!(read_settings(&path), Settings::default());
+    assert!(!bak_path(&path).exists());
+}
+
+#[test]
+fn set_persists_and_reopens() {
+    let root = TempRoot::new("set-roundtrip");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    let mut next = store.settings().clone();
+    next.tor.route_clearnet_via_tor = true;
+    next.privacy.disable_quic = false;
+    store.set(next.clone()).unwrap();
+
+    assert_eq!(store.settings(), &next);
+    assert!(store.settings().tor.route_clearnet_via_tor);
+    assert!(!store.settings().privacy.disable_quic);
+    assert!(store.settings().privacy.disable_webrtc);
+    assert!(store.settings().privacy.deny_device_permissions);
+    assert!(!tmp_path(&path).exists());
+
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings(), &next);
+    assert_eq!(read_settings(&path), next);
+    assert!(!bak_path(&path).exists());
+}
+
+#[test]
+fn update_persists_and_failed_update_leaves_memory_and_disk_unchanged() {
+    let root = TempRoot::new("update");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    store
+        .update(|s| {
+            s.tor.route_clearnet_via_tor = true;
+            s.privacy.deny_device_permissions = false;
+        })
+        .unwrap();
+    assert!(store.settings().tor.route_clearnet_via_tor);
+    assert!(!store.settings().privacy.deny_device_permissions);
+
+    let persisted = store.settings().clone();
+    assert_eq!(read_settings(&path), persisted);
+    assert_eq!(
+        ConfigStore::open(path.clone()).unwrap().settings(),
+        &persisted
+    );
+
+    let memory_before = store.settings().clone();
+    let disk_before = fs::read(&path).unwrap();
+
+    let err = store
+        .update(|s| {
+            s.tor.route_clearnet_via_tor = false;
+            s.schema_version = 99;
+        })
+        .unwrap_err();
+    assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
+    assert_eq!(store.settings(), &memory_before);
+    assert_eq!(fs::read(&path).unwrap(), disk_before);
+
+    let err = store
+        .update(|s| {
+            s.privacy.disable_quic = true;
+            s.schema_version = 0;
+        })
+        .unwrap_err();
+    assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
+    assert_eq!(store.settings(), &memory_before);
+    assert_eq!(fs::read(&path).unwrap(), disk_before);
+    assert!(!tmp_path(&path).exists());
+    assert!(!bak_path(&path).exists());
+    assert_eq!(
+        ConfigStore::open(path.clone()).unwrap().settings(),
+        &memory_before
+    );
+}
+
+#[test]
+fn open_corrupt_json_moves_original_to_bak_and_writes_defaults() {
+    let root = TempRoot::new("corrupt");
+    let path = root.file();
+    fs::create_dir_all(root.path()).unwrap();
+    let original = b"{\"schema_version\": 1, \"tor\": { this is not json";
+    fs::write(&path, original).unwrap();
+    // Um backup anterior é sobrescrito, não preservado.
+    fs::write(bak_path(&path), b"stale backup").unwrap();
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(store.settings(), &Settings::default());
+    assert_eq!(fs::read(bak_path(&path)).unwrap(), original);
+    assert_eq!(read_settings(&path), Settings::default());
+    assert_eq!(read_json(&path)["schema_version"], serde_json::json!(1));
+    assert!(!tmp_path(&path).exists());
+}
+
+#[test]
+fn open_future_schema_version_moves_original_to_bak_and_writes_defaults() {
+    let root = TempRoot::new("future-version");
+    let path = root.file();
+    fs::create_dir_all(root.path()).unwrap();
+    let original = br#"{
+        "schema_version": 999,
+        "tor": { "route_clearnet_via_tor": true },
+        "privacy": { "disable_quic": false, "disable_webrtc": false, "deny_device_permissions": false }
+    }"#;
+    fs::write(&path, original).unwrap();
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(store.settings(), &Settings::default());
+    assert_eq!(fs::read(bak_path(&path)).unwrap(), original);
+    assert_eq!(read_settings(&path), Settings::default());
+    assert_eq!(read_settings(&path).schema_version, SCHEMA_VERSION);
+    assert!(!tmp_path(&path).exists());
+}
+
+#[test]
+fn open_legacy_schema_version_zero_migrates_and_rewrites() {
+    let root = TempRoot::new("legacy-zero");
+    let path = root.file();
+    fs::create_dir_all(root.path()).unwrap();
+    let original = br#"{
+        "schema_version": 0,
+        "tor": { "route_clearnet_via_tor": true },
+        "privacy": { "disable_quic": false }
+    }"#;
+    fs::write(&path, original).unwrap();
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(store.settings().schema_version, SCHEMA_VERSION);
+    assert!(store.settings().tor.route_clearnet_via_tor);
+    assert!(!store.settings().privacy.disable_quic);
+    assert!(store.settings().privacy.disable_webrtc);
+    assert!(store.settings().privacy.deny_device_permissions);
+
+    let on_disk = read_settings(&path);
+    assert_eq!(on_disk, *store.settings());
+    assert_eq!(on_disk.schema_version, SCHEMA_VERSION);
+    assert_eq!(read_json(&path)["schema_version"], serde_json::json!(1));
+    assert!(!bak_path(&path).exists());
+    assert!(!tmp_path(&path).exists());
+
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(reopened.settings(), store.settings());
+}
+
+#[test]
+fn set_with_wrong_schema_version_is_invalid_and_leaves_memory_intact() {
+    let root = TempRoot::new("set-bad-schema");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+    store
+        .update(|s| {
+            s.tor.route_clearnet_via_tor = true;
+        })
+        .unwrap();
+
+    let before = store.settings().clone();
+    let disk_before = fs::read(&path).unwrap();
+
+    for version in [0, 2, 99] {
+        let mut bad = before.clone();
+        bad.schema_version = version;
+        let err = store.set(bad).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Invalid(_)),
+            "version {version}: got {err:?}"
+        );
+        assert_eq!(store.settings(), &before);
+        assert_eq!(fs::read(&path).unwrap(), disk_before);
+    }
+    assert!(!tmp_path(&path).exists());
+    assert!(!bak_path(&path).exists());
+}
+
+#[test]
+fn open_creates_parent_directories() {
+    let root = TempRoot::new("parent-dirs");
+    let path = root
+        .path()
+        .join("a")
+        .join("b")
+        .join("c")
+        .join("settings.json");
+    assert!(!root.path().exists());
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert!(path.is_file());
+    assert_eq!(store.path(), path.as_path());
+    assert_eq!(store.settings(), &Settings::default());
+    assert_eq!(read_settings(&path), Settings::default());
+}
+
+#[test]
+fn open_absent_schema_version_is_legacy_and_is_rewritten() {
+    let root = TempRoot::new("legacy-absent");
+    let path = root.file();
+    fs::create_dir_all(root.path()).unwrap();
+    fs::write(&path, br#"{"tor": {"route_clearnet_via_tor": true}}"#).unwrap();
+
+    let store = ConfigStore::open(path.clone()).unwrap();
+    assert_eq!(store.settings().schema_version, SCHEMA_VERSION);
+    assert!(store.settings().tor.route_clearnet_via_tor);
+    assert!(store.settings().privacy.disable_quic);
+    assert!(store.settings().privacy.disable_webrtc);
+    assert!(store.settings().privacy.deny_device_permissions);
+    assert!(!bak_path(&path).exists());
+
+    let raw = read_json(&path);
+    assert_eq!(raw["schema_version"], serde_json::json!(SCHEMA_VERSION));
+    assert_eq!(raw["tor"]["route_clearnet_via_tor"], serde_json::json!(true));
+    assert_eq!(read_settings(&path), *store.settings());
+}
+
+#[test]
+fn open_invalid_schema_version_or_shape_is_treated_as_corrupt() {
+    let cases: [(&str, &[u8]); 4] = [
+        ("string-version", br#"{"schema_version": "1"}"#),
+        ("negative-version", br#"{"schema_version": -1}"#),
+        ("float-version", br#"{"schema_version": 1.5}"#),
+        ("wrong-field-type", br#"{"schema_version": 1, "privacy": "nope"}"#),
+    ];
+    for (name, original) in cases {
+        let root = TempRoot::new(name);
+        let path = root.file();
+        fs::create_dir_all(root.path()).unwrap();
+        fs::write(&path, original).unwrap();
+
+        let store = ConfigStore::open(path.clone()).unwrap();
+        assert_eq!(store.settings(), &Settings::default(), "{name}");
+        assert_eq!(fs::read(bak_path(&path)).unwrap(), original, "{name}");
+        assert_eq!(read_settings(&path), Settings::default(), "{name}");
+        assert!(!tmp_path(&path).exists(), "{name}");
+    }
+}
+
+#[test]
+fn save_rewrites_current_state() {
+    let root = TempRoot::new("save");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+    store
+        .update(|s| s.privacy.disable_webrtc = false)
+        .unwrap();
+
+    fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+    store.save().unwrap();
+
+    assert_eq!(read_settings(&path), *store.settings());
+    assert!(!store.settings().privacy.disable_webrtc);
+    assert!(!tmp_path(&path).exists());
+    assert!(!bak_path(&path).exists());
+}
+
+#[test]
+fn failed_atomic_write_removes_tmp_and_keeps_memory() {
+    let root = TempRoot::new("failed-write");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+    let before = store.settings().clone();
+
+    // Substitui o arquivo por um diretório para forçar a falha do rename final.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    let mut next = before.clone();
+    next.privacy.disable_quic = false;
+    let err = store.set(next).unwrap_err();
+    assert!(matches!(err, ConfigError::Io(_)), "got {err:?}");
+    assert_eq!(store.settings(), &before);
+    assert!(!tmp_path(&path).exists());
+    assert!(path.is_dir());
+    assert!(!bak_path(&path).exists());
+}
