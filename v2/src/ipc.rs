@@ -1,9 +1,10 @@
 //! Contrato de mensagens entre o host Rust e os webviews do v2:
-//! chrome (abas + omnibox), conteúdo (páginas, com script de atalhos) e,
-//! nas versões seguintes, o diálogo de prompt do Tor.
+//! chrome (abas + omnibox + chip do Tor), conteúdo (páginas, com script de
+//! atalhos) e o diálogo nativo do motor Tor (prompt/progresso/erro).
 //!
 //! Chrome -> host: `window.ipc.postMessage(JSON.stringify(msg))`.
 //! Host -> chrome: `window.__oni.dispatch(msg)` via `evaluate_script`.
+//! Host -> diálogo: `window.__oni.dialog.show(msg)` via `evaluate_script`.
 
 use serde_json::{json, Value};
 
@@ -11,6 +12,8 @@ use serde_json::{json, Value};
 pub const MAX_CHROME_IPC_BYTES: usize = 8 * 1024;
 /// Teto de bytes para uma mensagem IPC vinda de uma aba de conteúdo.
 pub const MAX_CONTENT_IPC_BYTES: usize = 1024;
+/// Teto de bytes para uma mensagem IPC vinda do diálogo nativo do Tor.
+pub const MAX_DIALOG_IPC_BYTES: usize = 2 * 1024;
 
 /// Pedido vindo do webview de chrome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +26,8 @@ pub enum ChromeRequest {
     NewTab,
     CloseTab(u64),
     SelectTab(u64),
+    TorStart,
+    TorStop,
 }
 
 /// Faz o parse tolerante de uma mensagem do chrome. Tipo desconhecido -> `None`.
@@ -52,6 +57,41 @@ pub fn parse_chrome_request(body: &str) -> Option<ChromeRequest> {
         "newTab" => Some(ChromeRequest::NewTab),
         "closeTab" => tab_id.map(ChromeRequest::CloseTab),
         "selectTab" => tab_id.map(ChromeRequest::SelectTab),
+        "torStart" => Some(ChromeRequest::TorStart),
+        "torStop" => Some(ChromeRequest::TorStop),
+        _ => None,
+    }
+}
+
+/// Decisão do usuário no diálogo do motor Tor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogRequest {
+    /// `[Carregar]` no prompt; `dont_ask` reflete "não perguntar nesta sessão".
+    Load { dont_ask: bool },
+    /// `[Cancelar]` no prompt ou no progresso.
+    Cancel,
+    /// `[Tentar novamente]` na tela de erro.
+    Retry,
+    /// `[Fechar]` na tela de erro.
+    Close,
+}
+
+/// Parse de `{"type":"torDialog","action":"...","dontAsk":bool}`.
+pub fn parse_dialog_request(body: &str) -> Option<DialogRequest> {
+    if body.len() > MAX_DIALOG_IPC_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("type")?.as_str()? != "torDialog" {
+        return None;
+    }
+    match value.get("action")?.as_str()? {
+        "load" => Some(DialogRequest::Load {
+            dont_ask: value.get("dontAsk").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "cancel" => Some(DialogRequest::Cancel),
+        "retry" => Some(DialogRequest::Retry),
+        "close" => Some(DialogRequest::Close),
         _ => None,
     }
 }
@@ -98,8 +138,40 @@ pub struct TabView {
     pub can_go_forward: bool,
 }
 
+/// Estado do motor Tor como o chrome (chip) e o diálogo desenham.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorView {
+    Off,
+    Starting(u8),
+    Ready,
+    Error(String),
+}
+
+impl TorView {
+    fn to_json(&self) -> Value {
+        match self {
+            TorView::Off => json!({ "state": "off", "percent": 0 }),
+            TorView::Starting(percent) => json!({ "state": "starting", "percent": percent }),
+            TorView::Ready => json!({ "state": "ready", "percent": 100 }),
+            TorView::Error(message) => json!({ "state": "error", "percent": 0, "message": message }),
+        }
+    }
+}
+
+/// Serializa um valor JSON para embutir em script, escapando U+2028/U+2029
+/// (quebra de linha em parsers JS antigos).
+fn js_json(value: &Value) -> String {
+    let serialized = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    serialized
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 /// Script que entrega o estado atual ao chrome. Sempre emite `event: "state"`.
-pub fn state_script(active_tab_id: u64, status: &str, tabs: &[TabView]) -> String {
+pub fn state_script(active_tab_id: u64, status: &str, tabs: &[TabView], tor: &TorView) -> String {
     let tabs_json: Vec<Value> = tabs
         .iter()
         .map(|tab| {
@@ -118,18 +190,59 @@ pub fn state_script(active_tab_id: u64, status: &str, tabs: &[TabView]) -> Strin
         "activeTabId": active_tab_id,
         "status": status,
         "tabs": tabs_json,
+        "tor": tor.to_json(),
     });
-    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-    // U+2028/U+2029 são quebra de linha em parsers JS antigos; escapa por segurança.
-    let safe = serialized
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    format!("window.__oni && window.__oni.dispatch({safe});")
+    format!("window.__oni && window.__oni.dispatch({});", js_json(&payload))
 }
 
 /// Script que pede foco no omnibox do chrome.
 pub const FOCUS_OMNIBOX_SCRIPT: &str =
     "window.__oni && window.__oni.focusOmnibox && window.__oni.focusOmnibox();";
+
+fn dialog_script(payload: Value) -> String {
+    format!(
+        "window.__oni && window.__oni.dialog && window.__oni.dialog.show({});",
+        js_json(&payload)
+    )
+}
+
+/// Mostra o prompt "Endereço .onion — carregar motor Tor?" para `host`.
+pub fn dialog_prompt_script(host: &str) -> String {
+    dialog_script(json!({ "mode": "prompt", "host": host }))
+}
+
+/// Mostra o progresso do bootstrap do Tor.
+pub fn dialog_progress_script(host: &str, percent: u8, message: &str) -> String {
+    dialog_script(json!({
+        "mode": "progress",
+        "host": host,
+        "percent": percent,
+        "message": message,
+    }))
+}
+
+/// Atualiza apenas o percentual/mensagem do progresso já visível.
+pub fn dialog_progress_update_script(percent: u8, message: &str) -> String {
+    let payload = json!({ "percent": percent, "message": message });
+    format!(
+        "window.__oni && window.__oni.dialog && window.__oni.dialog.progress({});",
+        js_json(&payload)
+    )
+}
+
+/// Mostra a tela de erro do motor Tor.
+pub fn dialog_error_script(host: &str, message: &str) -> String {
+    dialog_script(json!({ "mode": "error", "host": host, "message": message }))
+}
+
+/// Esconde o diálogo.
+pub const DIALOG_HIDE_SCRIPT: &str =
+    "window.__oni && window.__oni.dialog && window.__oni.dialog.show({mode:'hidden'});";
+
+/// Mensagem padrão de progresso para um percentual.
+pub fn tor_progress_message(percent: u8) -> String {
+    format!("Conectando ao Tor… {percent}%")
+}
 
 #[cfg(test)]
 mod tests {
@@ -154,6 +267,8 @@ mod tests {
             parse_chrome_request(r#"{"type":"selectTab","tabId":3}"#),
             Some(ChromeRequest::SelectTab(3))
         );
+        assert_eq!(parse_chrome_request(r#"{"type":"torStart"}"#), Some(ChromeRequest::TorStart));
+        assert_eq!(parse_chrome_request(r#"{"type":"torStop"}"#), Some(ChromeRequest::TorStop));
     }
 
     #[test]
@@ -180,6 +295,41 @@ mod tests {
             " ".repeat(MAX_CHROME_IPC_BYTES)
         );
         assert_eq!(parse_chrome_request(&padded), None);
+    }
+
+    #[test]
+    fn parses_dialog_requests() {
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"load","dontAsk":true}"#),
+            Some(DialogRequest::Load { dont_ask: true })
+        );
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"load"}"#),
+            Some(DialogRequest::Load { dont_ask: false })
+        );
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"load","dontAsk":"yes"}"#),
+            Some(DialogRequest::Load { dont_ask: false })
+        );
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"cancel"}"#),
+            Some(DialogRequest::Cancel)
+        );
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"retry"}"#),
+            Some(DialogRequest::Retry)
+        );
+        assert_eq!(
+            parse_dialog_request(r#"{"type":"torDialog","action":"close"}"#),
+            Some(DialogRequest::Close)
+        );
+        assert_eq!(parse_dialog_request(r#"{"type":"torDialog","action":"eval"}"#), None);
+        assert_eq!(parse_dialog_request(r#"{"type":"navigate","action":"load"}"#), None);
+        let padded = format!(
+            r#"{{"type":"torDialog","action":"cancel"}}{}"#,
+            " ".repeat(MAX_DIALOG_IPC_BYTES)
+        );
+        assert_eq!(parse_dialog_request(&padded), None);
     }
 
     #[test]
@@ -211,12 +361,28 @@ mod tests {
             can_go_back: true,
             can_go_forward: false,
         }];
-        let script = state_script(1, "", &tabs);
+        let script = state_script(1, "", &tabs, &TorView::Starting(42));
         assert!(script.starts_with("window.__oni && window.__oni.dispatch("));
         assert!(script.contains("\"activeTabId\":1"));
         assert!(script.contains("\"event\":\"state\""));
         assert!(script.contains("\"canGoBack\":true"));
         assert!(script.contains("Test \\\"quoted\\\""));
+        assert!(script.contains("\"state\":\"starting\""));
+        assert!(script.contains("\"percent\":42"));
+    }
+
+    #[test]
+    fn state_script_encodes_tor_states() {
+        let off = state_script(1, "", &[], &TorView::Off);
+        assert!(off.contains("\"tor\":{"));
+        assert!(off.contains("\"state\":\"off\""));
+        assert!(off.contains("\"percent\":0"));
+        let ready = state_script(1, "", &[], &TorView::Ready);
+        assert!(ready.contains("\"state\":\"ready\""));
+        assert!(ready.contains("\"percent\":100"));
+        let err = state_script(1, "", &[], &TorView::Error("sem rede \"x\"".into()));
+        assert!(err.contains("\"state\":\"error\""));
+        assert!(err.contains("sem rede \\\"x\\\""));
     }
 
     #[test]
@@ -229,8 +395,31 @@ mod tests {
             can_go_back: false,
             can_go_forward: false,
         }];
-        let script = state_script(1, "", &tabs);
+        let script = state_script(1, "", &tabs, &TorView::Off);
         assert!(!script.contains('\u{2028}'));
         assert!(script.contains("\\u2028"));
+    }
+
+    #[test]
+    fn dialog_scripts_escape_payloads() {
+        let prompt = dialog_prompt_script("abc.onion");
+        assert!(prompt.starts_with("window.__oni && window.__oni.dialog && window.__oni.dialog.show("));
+        assert!(prompt.contains("\"mode\":\"prompt\""));
+        assert!(prompt.contains("\"host\":\"abc.onion\""));
+
+        let evil = dialog_error_script("h", "</script>\u{2028}\"x");
+        assert!(!evil.contains('\u{2028}'));
+        assert!(evil.contains("\\u2028"));
+        assert!(!evil.contains("</script>"));
+        assert!(evil.contains("\\u003c/script\\u003e"));
+
+        let progress = dialog_progress_script("abc.onion", 25, "Conectando ao Tor… 25%");
+        assert!(progress.contains("\"mode\":\"progress\""));
+        assert!(progress.contains("\"percent\":25"));
+        let update = dialog_progress_update_script(70, "Conectando ao Tor… 70%");
+        assert!(update.contains("dialog.progress("));
+        assert!(update.contains("\"percent\":70"));
+        assert!(DIALOG_HIDE_SCRIPT.contains("mode:'hidden'"));
+        assert_eq!(tor_progress_message(25), "Conectando ao Tor… 25%");
     }
 }

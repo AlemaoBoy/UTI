@@ -23,6 +23,7 @@
     --hover: rgba(255, 255, 255, 0.065);
     --press: rgba(255, 255, 255, 0.11);
     --focus: #5eead4;
+    --danger: #f87171;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -354,6 +355,62 @@
   .go-btn:active { background: rgba(45, 212, 191, 0.24); }
   .go-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 
+  /* ---------- Chip do motor Tor ---------- */
+
+  .tor-chip {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg-field);
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: default;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .tor-chip:hover { border-color: var(--line-strong); color: var(--text); }
+  .tor-chip:active { background: var(--press); }
+  .tor-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+  .tor-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex: 0 0 8px;
+  }
+
+  .tor-chip[data-tor="starting"] { color: #fde68a; border-color: rgba(251, 191, 36, 0.45); }
+  .tor-chip[data-tor="starting"] .tor-dot {
+    background: #fbbf24;
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.7);
+  }
+
+  .tor-chip[data-tor="ready"] {
+    color: #ccfbf1;
+    border-color: rgba(45, 212, 191, 0.55);
+    background: rgba(45, 212, 191, 0.10);
+  }
+  .tor-chip[data-tor="ready"] .tor-dot {
+    background: var(--accent);
+    box-shadow: 0 0 8px rgba(45, 212, 191, 0.7);
+  }
+
+  .tor-chip[data-tor="error"] { color: #fecaca; border-color: #7f1d1d; background: #2a1417; }
+  .tor-chip[data-tor="error"] .tor-dot { background: var(--danger); }
+
+  @media (max-width: 720px) {
+    .tor-label { display: none; }
+    .tor-chip { padding: 0 9px; }
+  }
+
   /* ---------- Loading indicator (2px) ---------- */
 
   .progress {
@@ -387,7 +444,7 @@
     100% { left: 100%; }
   }
 
-  /* ---------- Status toast (bloqueios/avisos da policy) ---------- */
+  /* ---------- Status toast (avisos da policy / Tor) ---------- */
 
   .status {
     position: absolute;
@@ -397,9 +454,9 @@
     max-width: calc(100% - 32px);
     padding: 5px 12px;
     border-radius: 7px;
-    border: 1px solid #7f1d1d;
-    background: #2a1417;
-    color: #fecaca;
+    border: 1px solid var(--line-strong);
+    background: #1b222d;
+    color: var(--text);
     font-size: 12px;
     line-height: 1.25;
     white-space: nowrap;
@@ -410,6 +467,12 @@
     pointer-events: none;
     z-index: 20;
     transition: opacity 140ms ease, transform 140ms ease;
+  }
+
+  .status.is-error {
+    border-color: #7f1d1d;
+    background: #2a1417;
+    color: #fecaca;
   }
 
   .status.is-visible {
@@ -461,6 +524,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
       </button>
     </div>
+
+    <button id="torChip" class="tor-chip" type="button" data-tor="off" title="Motor Tor desligado — clique para carregar" aria-label="Motor Tor desligado">
+      <span class="tor-dot" aria-hidden="true"></span>
+      <span id="torLabel" class="tor-label">Tor: desligado</span>
+    </button>
   </div>
 
   <div class="progress" id="progress" aria-hidden="true"><div class="progress-bar"></div></div>
@@ -491,12 +559,15 @@
   var input = document.getElementById("omnibox");
   var goBtn = document.getElementById("go");
   var statusEl = document.getElementById("status");
+  var torChip = document.getElementById("torChip");
+  var torLabel = document.getElementById("torLabel");
 
   /* ---------- State ---------- */
 
   var state = {
     activeTabId: 1,
     status: "",
+    tor: { state: "off", percent: 0, message: "" },
     tabs: [{ id: 1, title: DEFAULT_TITLE, url: "", loading: false, canGoBack: false, canGoForward: false }]
   };
   var dirty = false;      // user edited the omnibox since the last programmatic set
@@ -551,8 +622,43 @@
     return {
       activeTabId: active ? active.id : null,
       status: typeof src.status === "string" ? src.status : "",
+      tor: normalizeTor(src.tor),
       tabs: tabs
     };
+  }
+
+  function normalizeTor(raw) {
+    var src = raw && typeof raw === "object" ? raw : {};
+    var st = src.state;
+    if (st !== "off" && st !== "starting" && st !== "ready" && st !== "error") st = "off";
+    var percent = Number(src.percent);
+    if (!isFinite(percent)) percent = 0;
+    percent = Math.max(0, Math.min(100, Math.round(percent)));
+    return {
+      state: st,
+      percent: percent,
+      message: typeof src.message === "string" ? src.message : ""
+    };
+  }
+
+  function updateTor(tor) {
+    var t = normalizeTor(tor);
+    var label = "Tor: desligado";
+    var title = "Motor Tor desligado — clique para carregar";
+    if (t.state === "starting") {
+      label = "Tor: " + t.percent + "%";
+      title = "Carregando o motor Tor… " + t.percent + "% — clique para cancelar";
+    } else if (t.state === "ready") {
+      label = "Tor: pronto";
+      title = "Motor Tor pronto — clique para desligar";
+    } else if (t.state === "error") {
+      label = "Tor: erro";
+      title = "Falha no motor Tor — clique para tentar de novo";
+    }
+    torChip.setAttribute("data-tor", t.state);
+    torChip.title = title;
+    torChip.setAttribute("aria-label", title);
+    if (torLabel.textContent !== label) torLabel.textContent = label;
   }
 
   function displayUrl(url) {
@@ -720,6 +826,7 @@
     if (msg !== lastStatus || !statusEl.classList.contains("is-visible")) {
       lastStatus = msg;
       statusEl.textContent = msg;
+      statusEl.classList.toggle("is-error", /bloquead|falha|erro|inv[aá]lid|cancelad/i.test(msg));
       statusEl.classList.add("is-visible");
     }
     statusTimer = setTimeout(function () {
@@ -757,6 +864,7 @@
     state = next;
     if (activeChanged) dirty = false;
     showStatus(next.status);
+    updateTor(next.tor);
 
     var focused = document.activeElement === input;
     // User edits win while the omnibox is focused and dirty on the same tab;
@@ -844,6 +952,15 @@
     submitOmnibox();
   });
 
+  torChip.addEventListener("click", function () {
+    var st = state.tor ? state.tor.state : "off";
+    if (st === "ready" || st === "starting") {
+      send({ type: "torStop" });
+    } else {
+      send({ type: "torStart" });
+    }
+  });
+
   input.addEventListener("input", function () {
     dirty = true;
     refreshOmniVisual();
@@ -885,6 +1002,7 @@
 
   var boot = activeTabOf(state);
   updateControls(boot);
+  updateTor(state.tor);
   renderTabs();
   setOmniboxValue(displayUrl(boot ? boot.url : ""));
 })();

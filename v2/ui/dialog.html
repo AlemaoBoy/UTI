@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<title>oni — motor Tor</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #171c24;
+    --bg-deep: #0f1319;
+    --bg-card: #1b222d;
+    --line: #28303d;
+    --line-strong: #3a4658;
+    --text: #e9eff6;
+    --text-dim: #a3b0c2;
+    --text-faint: #758396;
+    --accent: #2dd4bf;
+    --accent-2: #38bdf8;
+    --accent-soft: rgba(45, 212, 191, 0.16);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --hover: rgba(255, 255, 255, 0.065);
+    --press: rgba(255, 255, 255, 0.11);
+    --focus: #5eead4;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(8, 11, 15, 0.72);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  body.is-open { display: flex; }
+
+  .card {
+    width: min(480px, 100%);
+    max-height: 100%;
+    overflow: auto;
+    padding: 22px 22px 18px;
+    border-radius: 14px;
+    border: 1px solid var(--line-strong);
+    background: linear-gradient(180deg, #202836 0%, var(--bg-card) 100%);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+    outline: none;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 8px;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .eyebrow .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px rgba(45, 212, 191, 0.7);
+  }
+
+  h1 {
+    margin: 0 0 8px;
+    font-size: 19px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .host {
+    display: block;
+    margin: 0 0 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-deep);
+    color: var(--text);
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  p { margin: 0 0 10px; color: var(--text-dim); }
+  .hint { color: var(--text-faint); font-size: 12.5px; }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin: 14px 0 4px;
+    color: var(--text-dim);
+    cursor: default;
+  }
+  .check input {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .bar-wrap {
+    height: 8px;
+    margin: 14px 0 10px;
+    border-radius: 999px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+  .bar {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+    box-shadow: 0 0 12px rgba(45, 212, 191, 0.45);
+    transition: width 220ms ease;
+  }
+  .bar.is-indeterminate {
+    width: 38% !important;
+    animation: oni-indet 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+  @keyframes oni-indet {
+    0% { margin-left: -40%; }
+    100% { margin-left: 102%; }
+  }
+
+  .error-box {
+    margin: 12px 0 4px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid #7f1d1d;
+    background: var(--danger-soft);
+    color: #fecaca;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 18px;
+  }
+  button {
+    font: inherit;
+    height: 34px;
+    padding: 0 15px;
+    border-radius: 9px;
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: var(--text);
+    cursor: default;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  button:hover { background: var(--hover); }
+  button:active { background: var(--press); }
+  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button.primary {
+    border-color: rgba(45, 212, 191, 0.7);
+    background: rgba(45, 212, 191, 0.16);
+    color: #ccfbf1;
+    font-weight: 600;
+  }
+  button.primary:hover { background: rgba(45, 212, 191, 0.26); }
+  button.danger { border-color: #7f1d1d; color: #fecaca; }
+
+  .hidden { display: none !important; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+    .bar { transition: none; }
+    .bar.is-indeterminate { animation: none; width: 100% !important; margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="card" id="card" role="dialog" aria-modal="true" aria-labelledby="title" tabindex="-1">
+  <div class="eyebrow"><span class="dot" aria-hidden="true"></span><span id="eyebrow">Motor Tor</span></div>
+  <h1 id="title">Endereço .onion — carregar motor Tor?</h1>
+
+  <div id="promptView">
+    <code class="host" id="host"></code>
+    <p>Endereços <code>.onion</code> só são acessados pelo motor Tor embutido (Arti). Ele ainda não está ligado.</p>
+    <p class="hint">Ao carregar, o Arti conecta à rede Tor sob demanda. Sem o motor ligado, nada é enviado a este endereço.</p>
+    <label class="check" for="dontAsk">
+      <input type="checkbox" id="dontAsk">
+      <span>não perguntar nesta sessão</span>
+    </label>
+  </div>
+
+  <div id="progressView" class="hidden">
+    <code class="host" id="progressHost"></code>
+    <p id="progressText">Conectando ao Tor… 0%</p>
+    <div class="bar-wrap" aria-hidden="true"><div class="bar" id="bar"></div></div>
+    <p class="hint">O bootstrap pode levar de 5 a 20 segundos na primeira vez; depois usa o cache local.</p>
+  </div>
+
+  <div id="errorView" class="hidden">
+    <code class="host" id="errorHost"></code>
+    <p>Não foi possível carregar o motor Tor.</p>
+    <div class="error-box" id="errorText"></div>
+  </div>
+
+  <div class="actions">
+    <button type="button" id="cancelBtn">Cancelar</button>
+    <button type="button" id="retryBtn" class="hidden">Tentar novamente</button>
+    <button type="button" id="loadBtn" class="primary">Carregar</button>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var body = document.body;
+  var titleEl = document.getElementById("title");
+  var eyebrowEl = document.getElementById("eyebrow");
+  var hostEl = document.getElementById("host");
+  var progressHostEl = document.getElementById("progressHost");
+  var errorHostEl = document.getElementById("errorHost");
+  var promptView = document.getElementById("promptView");
+  var progressView = document.getElementById("progressView");
+  var errorView = document.getElementById("errorView");
+  var progressText = document.getElementById("progressText");
+  var bar = document.getElementById("bar");
+  var errorText = document.getElementById("errorText");
+  var dontAsk = document.getElementById("dontAsk");
+  var cancelBtn = document.getElementById("cancelBtn");
+  var retryBtn = document.getElementById("retryBtn");
+  var loadBtn = document.getElementById("loadBtn");
+  var card = document.getElementById("card");
+
+  var view = { mode: "hidden", host: "", percent: 0, message: "", dontAsk: false };
+
+  function send(msg) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(msg));
+      }
+    } catch (err) {}
+  }
+
+  function setView(mode) {
+    view.mode = mode;
+    body.classList.toggle("is-open", mode !== "hidden");
+    promptView.classList.toggle("hidden", mode !== "prompt");
+    progressView.classList.toggle("hidden", mode !== "progress");
+    errorView.classList.toggle("hidden", mode !== "error");
+    loadBtn.classList.toggle("hidden", mode !== "prompt");
+    retryBtn.classList.toggle("hidden", mode !== "error");
+    cancelBtn.textContent = mode === "error" ? "Fechar" : "Cancelar";
+    if (mode !== "hidden") {
+      try { card.focus({ preventScroll: true }); } catch (err) { try { card.focus(); } catch (e2) {} }
+    }
+  }
+
+  function show(data) {
+    if (!data || typeof data !== "object") return;
+    var mode = typeof data.mode === "string" ? data.mode : "hidden";
+    view.host = typeof data.host === "string" ? data.host : view.host;
+    if (mode === "hidden") {
+      setView("hidden");
+      return;
+    }
+    if (mode === "prompt") {
+      titleEl.textContent = "Endereço .onion — carregar motor Tor?";
+      eyebrowEl.textContent = "Motor Tor";
+      hostEl.textContent = view.host;
+      dontAsk.checked = false;
+      view.dontAsk = false;
+      setView("prompt");
+      return;
+    }
+    if (mode === "progress") {
+      titleEl.textContent = "Carregando o motor Tor";
+      eyebrowEl.textContent = "Motor Tor";
+      progressHostEl.textContent = view.host;
+      progressHostEl.classList.toggle("hidden", !view.host);
+      setProgress(data.percent, data.message);
+      setView("progress");
+      return;
+    }
+    if (mode === "error") {
+      titleEl.textContent = "Falha no motor Tor";
+      eyebrowEl.textContent = "Motor Tor";
+      errorHostEl.textContent = view.host;
+      errorHostEl.classList.toggle("hidden", !view.host);
+      errorText.textContent = typeof data.message === "string" && data.message ? data.message : "Erro desconhecido.";
+      setView("error");
+    }
+  }
+
+  function setProgress(percent, message) {
+    var p = Number(percent);
+    if (!isFinite(p)) p = 0;
+    p = Math.max(0, Math.min(100, Math.round(p)));
+    view.percent = p;
+    if (typeof message === "string" && message) {
+      view.message = message;
+    } else {
+      view.message = "Conectando ao Tor… " + p + "%";
+    }
+    progressText.textContent = view.message;
+    bar.style.width = p + "%";
+    bar.classList.toggle("is-indeterminate", p <= 0 && view.mode === "progress");
+  }
+
+  loadBtn.addEventListener("click", function () {
+    view.dontAsk = !!dontAsk.checked;
+    send({ type: "torDialog", action: "load", dontAsk: view.dontAsk });
+  });
+  retryBtn.addEventListener("click", function () {
+    send({ type: "torDialog", action: "retry" });
+  });
+  cancelBtn.addEventListener("click", function () {
+    send({ type: "torDialog", action: view.mode === "error" ? "close" : "cancel" });
+  });
+
+  window.__oni = {
+    dialog: {
+      show: show,
+      progress: function (data) {
+        if (view.mode === "progress") setProgress(data && data.percent, data && data.message);
+      },
+      getState: function () {
+        return {
+          mode: view.mode,
+          host: view.host,
+          percent: view.percent,
+          message: view.message,
+          dontAsk: view.dontAsk
+        };
+      }
+    }
+  };
+})();
+</script>
+</body>
+</html>

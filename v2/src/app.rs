@@ -1,7 +1,10 @@
-//! Estado do navegador v2 (v2.1 — base de segurança): abas, chrome, layout,
-//! proxy local do `oni-netd` e validação de IPC.
+//! Estado do navegador v2 (v2.2 — motor Tor sob demanda): abas, chrome,
+//! layout, proxy local do `oni-netd`, prompt "Endereço .onion — carregar motor
+//! Tor?", progresso do bootstrap e cancelamento sem tocar na rede.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -22,19 +25,31 @@ use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDe
 use oni_store::HistoryStore;
 
 use crate::ipc::{
-    self, ChromeRequest, ContentAction, TabView, MAX_CHROME_IPC_BYTES, MAX_CONTENT_IPC_BYTES,
+    self, ChromeRequest, ContentAction, DialogRequest, TabView, TorView, MAX_CHROME_IPC_BYTES,
+    MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
 };
 
 /// Altura lógica do webview de chrome (abas + barra de endereço).
 pub const CHROME_HEIGHT: f64 = 84.0;
 /// Página inicial da v2 (clearnet até a v2.3 introduzir `oni://start`).
 pub const START_URL: &str = "https://duckduckgo.com/";
-/// Status exibido quando o usuário tenta abrir um `.onion` sem o motor Tor pronto.
-pub const ONION_UNAVAILABLE: &str =
-    "Endereço .onion: carregue o motor Tor para navegar (o pedido chega na v2.2)";
+
+/// Status depois de cancelar o prompt do Tor.
+pub const STATUS_TOR_CANCELLED_ONION: &str = "Acesso .onion cancelado — motor Tor não carregado";
+/// Status depois de cancelar o carregamento do motor.
+pub const STATUS_TOR_CANCELLED_LOAD: &str = "Carregamento do motor Tor cancelado";
+/// Status quando o motor é desligado.
+pub const STATUS_TOR_OFF: &str = "Motor Tor desligado";
+/// Status quando o bootstrap termina.
+pub const STATUS_TOR_READY: &str = "Motor Tor pronto";
+
+/// `.onion` v3 usado no `--smoke` (56 caracteres base32 + `.onion`).
+pub const SMOKE_ONION_HOST: &str = concat!(
+    "aaaaaaaa", "aaaaaaaa", "aaaaaaaa", "aaaaaaaa", "aaaaaaaa", "aaaaaaaa", "aaaaaaaa", ".onion"
+);
 
 /// v2: hosts `.onion` (ou o host literal `onion`) são reconhecidos antes de qualquer DNS.
-fn is_onion_url(url: &str) -> bool {
+pub fn is_onion_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
@@ -43,6 +58,56 @@ fn is_onion_url(url: &str) -> bool {
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     is_onion_v3_host(&host) || host == "onion" || host.ends_with(".onion")
+}
+
+/// URL http(s) "clearnet" (qualquer http/https com host; `.onion` é tratado à parte).
+pub fn is_clearnet_http(url: &str) -> bool {
+    match Url::parse(url) {
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Decide se a navegação precisa do motor Tor pronto antes de sair.
+pub fn needs_tor(is_onion: bool, route_all_clearnet_via_tor: bool, is_clearnet_http: bool) -> bool {
+    is_onion || (route_all_clearnet_via_tor && is_clearnet_http)
+}
+
+/// Host de uma URL para exibição (sem porta; fallback = URL truncada).
+pub fn host_of(url: &str) -> String {
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if !host.is_empty() {
+                return host;
+            }
+        }
+    }
+    url.chars().take(120).collect()
+}
+
+/// Normaliza a entrada do omnibox para o navegador v2: `.onion` digitado sem
+/// esquema vira `http://<host>.onion/` (serviços onion costumam falar HTTP;
+/// `https://` explícito é preservado).
+pub fn normalize_browser_input(raw: &str) -> NavDecision {
+    match normalize_input(raw) {
+        NavDecision::Navigate(url) if is_onion_url(&url) => {
+            let trimmed = raw.trim();
+            if trimmed.to_ascii_lowercase().starts_with("https://") {
+                return NavDecision::Navigate(url);
+            }
+            if let Ok(mut parsed) = Url::parse(&url) {
+                if parsed.set_scheme("http").is_ok() {
+                    return NavDecision::Navigate(parsed.to_string());
+                }
+            }
+            NavDecision::Navigate(url)
+        }
+        other => other,
+    }
 }
 
 /// Argumentos do Chromium/WebView2 aplicados a TODOS os webviews.
@@ -94,7 +159,7 @@ pub fn browser_args(proxy_port: u16, settings: &Settings) -> String {
     args
 }
 
-/// Resposta de permissão do webview. Por padrão (v2.1) tudo é negado.
+/// Resposta de permissão do webview. Por padrão tudo é negado.
 pub fn permission_response(deny_device_permissions: bool, _kind: PermissionKind) -> PermissionResponse {
     if deny_device_permissions {
         PermissionResponse::Deny
@@ -103,11 +168,16 @@ pub fn permission_response(deny_device_permissions: bool, _kind: PermissionKind)
     }
 }
 
-/// O chrome é servido por `NavigateToString` (`about:blank`). Qualquer outra
-/// origem no canal IPC do chrome é ruído e deve ser descartada.
+/// O chrome e o diálogo são servidos por `NavigateToString` (`about:blank`).
+/// Qualquer outra origem nesses canais IPC é ruído e deve ser descartada.
 pub fn chrome_ipc_source_ok(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     lower.is_empty() || lower == "about:blank" || lower.starts_with("data:text/html")
+}
+
+/// O diálogo nativo do Tor segue a mesma regra do chrome (HTML embutido).
+pub fn dialog_ipc_source_ok(uri: &str) -> bool {
+    chrome_ipc_source_ok(uri)
 }
 
 /// O conteúdo só pode falar por IPC a partir de páginas http(s)/oni válidas.
@@ -133,14 +203,17 @@ pub fn content_ipc_source_ok(uri: &str) -> bool {
 pub enum UserEvent {
     ChromeMsg(String),
     ContentMsg { tab_id: u64, body: String },
+    DialogMsg(String),
     PageLoad { tab_id: u64, phase: LoadPhase, url: String },
     Title { tab_id: u64, title: String },
     Navigating { tab_id: u64, url: String },
     NewWindow { url: String },
-    /// Resultado de `evaluate_script_with_callback` no chrome, marcado por tag.
+    /// Navegação dentro da aba que precisa do motor Tor (ex.: link `.onion`).
+    TorRequired { tab_id: u64, url: String },
+    /// URL inicial vinda da linha de comando que precisa do Tor.
+    StartupTor { url: String },
+    /// Resultado de `evaluate_script_with_callback`, marcado por tag.
     Eval { tag: String, value: String },
-    /// Mensagem de status vinda de um handler de navegação (ex.: `.onion` bloqueado).
-    Status { text: String },
     /// Estado do motor Tor emitido pelo `oni-netd`.
     TorState(TorState),
 }
@@ -149,6 +222,29 @@ pub enum UserEvent {
 pub enum LoadPhase {
     Started,
     Finished,
+}
+
+/// Onde a navegação pendente (à espera do Tor) vai cair quando o motor ficar pronto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTarget {
+    Active,
+    Tab(u64),
+    NewTab,
+}
+
+#[derive(Debug, Clone)]
+struct PendingNav {
+    target: NavTarget,
+    url: String,
+}
+
+/// Qual tela o diálogo nativo do Tor está mostrando.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogMode {
+    Hidden,
+    Prompt,
+    Progress,
+    Error,
 }
 
 /// Script injetado no início de cada documento das abas.
@@ -186,7 +282,9 @@ struct Tab {
 }
 
 /// Roteiro do modo `--smoke`: chrome IPC -> example.com carrega -> nova aba ->
-/// fecha aba -> URL `javascript:` bloqueada pela policy com status no chrome.
+/// fecha aba -> URL `javascript:` bloqueada pela policy -> `.onion` abre o
+/// prompt do Tor -> cancelar não navega -> carregar mostra progresso -> cancelar
+/// para o motor.
 pub struct Smoke {
     pub started: Instant,
     pub phase: u8,
@@ -277,6 +375,13 @@ pub struct App {
     netd_handle: NetdHandle,
     proxy_port: u16,
     tor_state: TorState,
+    pending_nav: Option<PendingNav>,
+    dialog: Option<WebView>,
+    dialog_mode: DialogMode,
+    dialog_host: String,
+    tor_dont_ask: bool,
+    tor_ready_flag: Arc<AtomicBool>,
+    route_all_flag: Arc<AtomicBool>,
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -317,16 +422,6 @@ impl App {
         initial_url: String,
         smoke: Option<Smoke>,
     ) -> Result<Self, String> {
-        let requested_url = match normalize_input(&initial_url) {
-            NavDecision::Navigate(url) => url,
-            NavDecision::Blocked(_) => START_URL.to_string(),
-        };
-        let blocked_onion = is_onion_url(&requested_url);
-        let start_url = if blocked_onion {
-            START_URL.to_string()
-        } else {
-            requested_url
-        };
         let scale = window.scale_factor();
         let logical = window.inner_size().to_logical::<f64>(scale);
         let width = logical.width.max(1.0);
@@ -337,11 +432,24 @@ impl App {
             .map_err(|e| format!("configurações: {e}"))?;
         let settings = config.settings().clone();
 
+        let route_all = settings.tor.route_clearnet_via_tor;
+        let (start_url, startup_tor_url) = match normalize_browser_input(&initial_url) {
+            NavDecision::Navigate(url) => {
+                let needs = needs_tor(is_onion_url(&url), route_all, is_clearnet_http(&url));
+                if needs {
+                    (START_URL.to_string(), Some(url))
+                } else {
+                    (url, None)
+                }
+            }
+            NavDecision::Blocked(_) => (START_URL.to_string(), None),
+        };
+
         // Proxy local sempre primeiro: sem `oni-netd` o navegador não inicia (fail-closed).
         let event_proxy = proxy.clone();
         let netd = Netd::start(
             NetdBuilder::new(&data_dir)
-                .route_clearnet_via_tor(settings.tor.route_clearnet_via_tor)
+                .route_clearnet_via_tor(route_all)
                 .on_event(move |ev| {
                     let NetdEvent::TorState(state) = ev;
                     let _ = event_proxy.send_event(UserEvent::TorState(state));
@@ -368,6 +476,8 @@ impl App {
                 let source = req.uri().to_string();
                 if req.body().len() <= MAX_CHROME_IPC_BYTES && chrome_ipc_source_ok(&source) {
                     let _ = chrome_proxy.send_event(UserEvent::ChromeMsg(req.body().clone()));
+                } else {
+                    eprintln!("[oni] ipc do chrome rejeitado (origem {source} ou tamanho)");
                 }
             })
             .with_bounds(rect(0.0, 0.0, width, CHROME_HEIGHT))
@@ -385,7 +495,7 @@ impl App {
             next_id: 1,
             history,
             status: String::new(),
-            proxy,
+            proxy: proxy.clone(),
             width,
             height,
             smoke,
@@ -394,11 +504,17 @@ impl App {
             netd_handle,
             proxy_port,
             tor_state: TorState::Off,
+            pending_nav: None,
+            dialog: None,
+            dialog_mode: DialogMode::Hidden,
+            dialog_host: String::new(),
+            tor_dont_ask: false,
+            tor_ready_flag: Arc::new(AtomicBool::new(false)),
+            route_all_flag: Arc::new(AtomicBool::new(route_all)),
         };
         app.open_tab(&start_url, true);
-        if blocked_onion {
-            app.status = ONION_UNAVAILABLE.to_string();
-            app.push_state();
+        if let Some(url) = startup_tor_url {
+            let _ = proxy.send_event(UserEvent::StartupTor { url });
         }
         Ok(app)
     }
@@ -425,6 +541,207 @@ impl App {
         for tab in &self.tabs {
             let _ = tab.webview.set_bounds(self.content_rect());
         }
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.set_bounds(self.content_rect());
+        }
+    }
+
+    // -------------------------------------------------------------- diálogo
+
+    /// Cria o webview do diálogo nativo do Tor na primeira necessidade.
+    fn ensure_dialog(&mut self) -> bool {
+        if self.dialog.is_some() {
+            return true;
+        }
+        let proxy = self.proxy.clone();
+        let args = browser_args(self.proxy_port, self.config.settings());
+        let bounds = self.content_rect();
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_html(include_str!("../ui/dialog.html"))
+            .with_visible(false)
+            .with_additional_browser_args(args)
+            .with_permission_handler(|kind| permission_response(true, kind))
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+            .with_devtools(cfg!(debug_assertions))
+            .with_ipc_handler(move |req: Request<String>| {
+                let source = req.uri().to_string();
+                if req.body().len() <= MAX_DIALOG_IPC_BYTES && dialog_ipc_source_ok(&source) {
+                    let _ = proxy.send_event(UserEvent::DialogMsg(req.body().clone()));
+                } else {
+                    eprintln!("[oni] ipc do diálogo rejeitado (origem {source} ou tamanho)");
+                }
+            })
+            .with_bounds(bounds);
+        match builder.build_as_child(&self.window) {
+            Ok(webview) => {
+                self.dialog = Some(webview);
+                true
+            }
+            Err(err) => {
+                eprintln!("[oni] falha ao criar o diálogo do Tor: {err}");
+                false
+            }
+        }
+    }
+
+    fn show_tor_prompt(&mut self, host: &str) {
+        if !self.ensure_dialog() {
+            return;
+        }
+        self.dialog_mode = DialogMode::Prompt;
+        self.dialog_host = host.to_string();
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.set_bounds(self.content_rect());
+            let _ = dialog.set_visible(true);
+            let _ = dialog.evaluate_script(&ipc::dialog_prompt_script(host));
+            let _ = dialog.focus();
+        }
+    }
+
+    fn show_tor_progress(&mut self, host: &str, percent: u8, message: &str) {
+        if !self.ensure_dialog() {
+            return;
+        }
+        self.dialog_mode = DialogMode::Progress;
+        self.dialog_host = host.to_string();
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.set_bounds(self.content_rect());
+            let _ = dialog.set_visible(true);
+            let _ = dialog.evaluate_script(&ipc::dialog_progress_script(host, percent, message));
+            let _ = dialog.focus();
+        }
+    }
+
+    fn update_tor_progress(&mut self, percent: u8) {
+        if self.dialog_mode != DialogMode::Progress {
+            return;
+        }
+        let message = ipc::tor_progress_message(percent);
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.evaluate_script(&ipc::dialog_progress_update_script(percent, &message));
+        }
+    }
+
+    fn show_tor_error(&mut self, host: &str, message: &str) {
+        if !self.ensure_dialog() {
+            return;
+        }
+        self.dialog_mode = DialogMode::Error;
+        self.dialog_host = host.to_string();
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.set_bounds(self.content_rect());
+            let _ = dialog.set_visible(true);
+            let _ = dialog.evaluate_script(&ipc::dialog_error_script(host, message));
+            let _ = dialog.focus();
+        }
+    }
+
+    fn hide_dialog(&mut self) {
+        self.dialog_mode = DialogMode::Hidden;
+        if let Some(dialog) = &self.dialog {
+            let _ = dialog.evaluate_script(ipc::DIALOG_HIDE_SCRIPT);
+            let _ = dialog.set_visible(false);
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) {
+            let _ = tab.webview.focus();
+        }
+    }
+
+    // ------------------------------------------------------------ motor Tor
+
+    fn tor_view(&self) -> TorView {
+        match &self.tor_state {
+            TorState::Off => TorView::Off,
+            TorState::Starting { percent } => TorView::Starting(*percent),
+            TorState::Ready => TorView::Ready,
+            TorState::Error(message) => TorView::Error(message.clone()),
+        }
+    }
+
+    /// Sobe o motor Tor (se ainda não estiver pronto/subindo) e mostra o progresso.
+    fn start_tor(&mut self) {
+        if matches!(self.tor_state, TorState::Ready | TorState::Starting { .. }) {
+            return;
+        }
+        self.tor_state = TorState::Starting { percent: 0 };
+        self.tor_ready_flag.store(false, Ordering::Relaxed);
+        self.netd_handle.start_tor();
+        let host = self
+            .pending_nav
+            .as_ref()
+            .map(|p| host_of(&p.url))
+            .unwrap_or_default();
+        let message = ipc::tor_progress_message(0);
+        self.show_tor_progress(&host, 0, &message);
+        self.status = message;
+        self.push_state();
+    }
+
+    fn stop_tor(&mut self) {
+        self.netd_handle.stop_tor();
+        self.pending_nav = None;
+        self.tor_ready_flag.store(false, Ordering::Relaxed);
+        self.tor_state = TorState::Off;
+        if matches!(self.dialog_mode, DialogMode::Progress | DialogMode::Error) {
+            self.hide_dialog();
+        }
+        self.status = STATUS_TOR_OFF.to_string();
+        self.push_state();
+    }
+
+    fn handle_tor_state(&mut self, state: TorState) {
+        self.tor_ready_flag.store(matches!(state, TorState::Ready), Ordering::Relaxed);
+        self.tor_state = state.clone();
+        let pending_host = self.pending_nav.as_ref().map(|p| host_of(&p.url));
+        match state {
+            TorState::Starting { percent } => {
+                let message = ipc::tor_progress_message(percent);
+                match &pending_host {
+                    Some(host) => {
+                        if self.dialog_mode == DialogMode::Progress && self.dialog_host == *host {
+                            self.update_tor_progress(percent);
+                        } else {
+                            self.show_tor_progress(host, percent, &message);
+                        }
+                    }
+                    None => {
+                        if self.dialog_mode == DialogMode::Progress {
+                            self.update_tor_progress(percent);
+                        }
+                    }
+                }
+                self.status = message;
+            }
+            TorState::Ready => {
+                self.status = STATUS_TOR_READY.to_string();
+                if let Some(pending) = self.pending_nav.take() {
+                    self.hide_dialog();
+                    self.dispatch_navigation(pending.target, &pending.url);
+                    return;
+                }
+                if self.dialog_mode == DialogMode::Progress {
+                    self.hide_dialog();
+                }
+            }
+            TorState::Error(message) => {
+                let host = match &pending_host {
+                    Some(host) => host.clone(),
+                    None => self.dialog_host.clone(),
+                };
+                if pending_host.is_some() || self.dialog_mode == DialogMode::Progress {
+                    self.show_tor_error(&host, &message);
+                }
+                self.status = format!("Falha no motor Tor: {message}");
+            }
+            TorState::Off => {
+                self.pending_nav = None;
+                if matches!(self.dialog_mode, DialogMode::Progress | DialogMode::Error) {
+                    self.hide_dialog();
+                }
+                self.status = STATUS_TOR_OFF.to_string();
+            }
+        }
+        self.push_state();
     }
 
     // ----------------------------------------------------------- tab creation
@@ -435,10 +752,12 @@ impl App {
         let p_nav = proxy.clone();
         let p_new = proxy.clone();
         let p_title = proxy.clone();
-        let p_load = proxy.clone();
+        let p_load = proxy;
         let bounds = self.content_rect();
         let args = browser_args(self.proxy_port, self.config.settings());
         let deny_permissions = self.config.settings().privacy.deny_device_permissions;
+        let tor_ready_flag = self.tor_ready_flag.clone();
+        let route_all_flag = self.route_all_flag.clone();
 
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_url(url)
@@ -456,21 +775,37 @@ impl App {
                 }
             })
             .with_navigation_handler(move |target: String| {
-                let is_onion = is_onion_url(&target);
-                let allowed = is_navigation_allowed(&target) && !is_onion;
-                if allowed {
+                let onion = is_onion_url(&target);
+                let http = is_clearnet_http(&target);
+                let route_all = route_all_flag.load(Ordering::Relaxed);
+                let tor_ready = tor_ready_flag.load(Ordering::Relaxed);
+                let needs = needs_tor(onion, route_all, http);
+                if needs {
+                    if tor_ready && is_navigation_allowed(&target) {
+                        let _ = p_nav.send_event(UserEvent::Navigating {
+                            tab_id: id,
+                            url: target,
+                        });
+                        true
+                    } else {
+                        // Nada sai para a rede: a navegação é cancelada e o
+                        // host decide entre prompt, progresso ou recusa.
+                        let _ = p_nav.send_event(UserEvent::TorRequired {
+                            tab_id: id,
+                            url: target,
+                        });
+                        false
+                    }
+                } else if is_navigation_allowed(&target) {
                     let _ = p_nav.send_event(UserEvent::Navigating {
                         tab_id: id,
                         url: target,
                     });
-                } else if is_onion {
-                    let _ = p_nav.send_event(UserEvent::Status {
-                        text: ONION_UNAVAILABLE.to_string(),
-                    });
+                    true
                 } else {
                     eprintln!("[oni] navegação bloqueada: {target}");
+                    false
                 }
-                allowed
             })
             .with_new_window_req_handler(move |target: String, _features| {
                 let _ = p_new.send_event(UserEvent::NewWindow { url: target });
@@ -596,24 +931,87 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    fn navigate_active(&mut self, url: &str) {
-        self.status.clear();
-        let Some(idx) = self.active_index() else {
-            self.open_tab(url, true);
+    /// Ponto único de decisão: clearnet direta segue; `.onion` (ou clearnet
+    /// com "tudo pelo Tor") exige motor pronto, senão pergunta ou enfileira.
+    fn request_navigation(&mut self, target: NavTarget, url: String) {
+        let needs = needs_tor(
+            is_onion_url(&url),
+            self.route_all_flag.load(Ordering::Relaxed),
+            is_clearnet_http(&url),
+        );
+        if !needs {
+            self.dispatch_navigation(target, &url);
             return;
-        };
-        {
+        }
+        if matches!(self.tor_state, TorState::Ready) {
+            self.status.clear();
+            self.dispatch_navigation(target, &url);
+            return;
+        }
+        let host = host_of(&url);
+        self.pending_nav = Some(PendingNav { target, url });
+        if self.tor_dont_ask {
+            self.start_tor();
+            return;
+        }
+        match self.tor_state.clone() {
+            TorState::Starting { percent } => {
+                let message = ipc::tor_progress_message(percent);
+                self.show_tor_progress(&host, percent, &message);
+                self.status = message;
+            }
+            TorState::Error(message) => {
+                self.show_tor_error(&host, &message);
+                self.status = format!("Falha no motor Tor: {message}");
+            }
+            _ => {
+                self.show_tor_prompt(&host);
+                self.status.clear();
+            }
+        }
+        self.push_state();
+    }
+
+    fn dispatch_navigation(&mut self, target: NavTarget, url: &str) {
+        match target {
+            NavTarget::Active => self.navigate_active(url),
+            NavTarget::Tab(id) => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    self.load_in_tab(id, url);
+                } else {
+                    self.navigate_active(url);
+                }
+            }
+            NavTarget::NewTab => self.open_tab(url, true),
+        }
+    }
+
+    fn load_in_tab(&mut self, id: u64, url: &str) {
+        if Some(id) != self.active {
+            self.activate_internal(id, false);
+        }
+        self.status.clear();
+        if let Some(idx) = self.active_index() {
             let tab = &mut self.tabs[idx];
             tab.loading = true;
             tab.url = url.to_string();
             tab.title.clear();
             let _ = tab.webview.load_url(url);
+            let _ = tab.webview.focus();
         }
         let _ = self
             .chrome
             .evaluate_script("if (document.activeElement) document.activeElement.blur();");
-        let _ = self.tabs[idx].webview.focus();
         self.push_state();
+    }
+
+    fn navigate_active(&mut self, url: &str) {
+        let Some(idx) = self.active_index() else {
+            self.open_tab(url, true);
+            return;
+        };
+        let id = self.tabs[idx].id;
+        self.load_in_tab(id, url);
     }
 
     fn reload_active(&mut self) {
@@ -634,6 +1032,8 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ IPC
+
     fn handle_chrome_message(&mut self, body: &str) {
         let Some(request) = ipc::parse_chrome_request(body) else {
             return;
@@ -643,14 +1043,9 @@ impl App {
                 if let Some(smoke) = self.smoke.as_mut() {
                     smoke.saw_chrome_ipc = true;
                 }
-                match normalize_input(&raw) {
+                match normalize_browser_input(&raw) {
                     NavDecision::Navigate(url) => {
-                        if is_onion_url(&url) {
-                            self.status = ONION_UNAVAILABLE.to_string();
-                            self.push_state();
-                        } else {
-                            self.navigate_active(&url);
-                        }
+                        self.request_navigation(NavTarget::Active, url);
                     }
                     NavDecision::Blocked(reason) if reason == "empty address" => {
                         self.push_state();
@@ -681,6 +1076,49 @@ impl App {
                 } else {
                     self.push_state();
                 }
+            }
+            ChromeRequest::TorStart => match self.tor_state {
+                TorState::Off | TorState::Error(_) => self.start_tor(),
+                _ => {}
+            },
+            ChromeRequest::TorStop => self.stop_tor(),
+        }
+    }
+
+    fn handle_dialog_message(&mut self, body: &str) {
+        let Some(request) = ipc::parse_dialog_request(body) else {
+            return;
+        };
+        match request {
+            DialogRequest::Load { dont_ask } => {
+                if dont_ask {
+                    self.tor_dont_ask = true;
+                }
+                self.start_tor();
+            }
+            DialogRequest::Retry => self.start_tor(),
+            DialogRequest::Cancel => match self.dialog_mode {
+                DialogMode::Prompt => {
+                    self.pending_nav = None;
+                    self.hide_dialog();
+                    self.status = STATUS_TOR_CANCELLED_ONION.to_string();
+                    self.push_state();
+                }
+                DialogMode::Progress => {
+                    self.pending_nav = None;
+                    self.netd_handle.stop_tor();
+                    self.tor_ready_flag.store(false, Ordering::Relaxed);
+                    self.tor_state = TorState::Off;
+                    self.hide_dialog();
+                    self.status = STATUS_TOR_CANCELLED_LOAD.to_string();
+                    self.push_state();
+                }
+                _ => {}
+            },
+            DialogRequest::Close => {
+                self.pending_nav = None;
+                self.hide_dialog();
+                self.push_state();
             }
         }
     }
@@ -741,6 +1179,7 @@ impl App {
                     }
                 }
             }
+            UserEvent::DialogMsg(body) => self.handle_dialog_message(&body),
             UserEvent::Title { tab_id, title } => {
                 let title = title.trim().to_string();
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -752,7 +1191,9 @@ impl App {
             }
             UserEvent::Navigating { tab_id, url } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.url = url;
+                    if !url.is_empty() && url != "about:blank" {
+                        tab.url = url;
+                    }
                 }
                 self.push_state();
             }
@@ -762,26 +1203,24 @@ impl App {
                 url,
             } => self.handle_page_load(tab_id, phase, url),
             UserEvent::NewWindow { url } => {
-                if is_navigation_allowed(&url) && !is_onion_url(&url) {
-                    self.open_tab(&url, true);
-                } else if is_onion_url(&url) {
-                    self.status = ONION_UNAVAILABLE.to_string();
-                    self.push_state();
+                if is_navigation_allowed(&url) {
+                    self.request_navigation(NavTarget::NewTab, url);
+                } else {
+                    eprintln!("[oni] nova janela bloqueada: {url}");
                 }
+            }
+            UserEvent::TorRequired { tab_id, url } => {
+                self.request_navigation(NavTarget::Tab(tab_id), url);
+            }
+            UserEvent::StartupTor { url } => {
+                self.request_navigation(NavTarget::Active, url);
             }
             UserEvent::Eval { tag, value } => {
                 if let Some(smoke) = self.smoke.as_mut() {
                     smoke.last_eval = Some((tag, value));
                 }
             }
-            UserEvent::Status { text } => {
-                self.status = text;
-                self.push_state();
-            }
-            UserEvent::TorState(state) => {
-                self.tor_state = state;
-                self.push_state();
-            }
+            UserEvent::TorState(state) => self.handle_tor_state(state),
         }
     }
 
@@ -813,7 +1252,8 @@ impl App {
             })
             .collect();
 
-        let script = ipc::state_script(active_id, &self.status, &views);
+        let tor = self.tor_view();
+        let script = ipc::state_script(active_id, &self.status, &views, &tor);
         if let Err(err) = self.chrome.evaluate_script(&script) {
             eprintln!("[oni] falha ao atualizar o chrome: {err}");
         }
@@ -846,6 +1286,23 @@ impl App {
         }
     }
 
+    fn eval_dialog(&mut self, tag: &str, script: &str) {
+        let proxy = self.proxy.clone();
+        let tag = tag.to_string();
+        let Some(dialog) = &self.dialog else {
+            eprintln!("[smoke] diálogo não existe");
+            return;
+        };
+        if let Err(err) = dialog.evaluate_script_with_callback(script, move |value| {
+            let _ = proxy.send_event(UserEvent::Eval {
+                tag: tag.clone(),
+                value,
+            });
+        }) {
+            eprintln!("[smoke] evaluate_script_with_callback (diálogo) falhou: {err}");
+        }
+    }
+
     fn post_from_chrome(&mut self, message: &str) {
         let script = format!(
             "window.ipc && window.ipc.postMessage({});",
@@ -856,6 +1313,20 @@ impl App {
         }
     }
 
+    fn post_from_dialog(&mut self, message: &str) {
+        let script = format!(
+            "window.ipc && window.ipc.postMessage({});",
+            serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        let Some(dialog) = &self.dialog else {
+            eprintln!("[smoke] diálogo não existe para post");
+            return;
+        };
+        if let Err(err) = dialog.evaluate_script(&script) {
+            eprintln!("[smoke] evaluate_script (diálogo) falhou: {err}");
+        }
+    }
+
     fn fail_smoke(&mut self, reason: &str, code: i32) -> ! {
         let (phase, ipc, loaded) = self
             .smoke
@@ -863,9 +1334,24 @@ impl App {
             .map(|s| (s.phase, s.saw_chrome_ipc, s.saw_load_finished))
             .unwrap_or((0, false, false));
         eprintln!(
-            "[smoke] FAIL phase={phase} chrome_ipc={ipc} load_finished={loaded}: {reason}"
+            "[smoke] FAIL phase={phase} dialog={:?} pending={} tor={:?} chrome_ipc={ipc} load_finished={loaded}: {reason}",
+            self.dialog_mode,
+            self.pending_nav.is_some(),
+            self.tor_state
         );
         std::process::exit(code);
+    }
+
+    fn smoke_take_eval(&mut self, tag: &str) -> Option<Result<serde_json::Value, String>> {
+        let matched = self
+            .smoke
+            .as_ref()
+            .and_then(|s| s.last_eval.clone())
+            .filter(|(t, _)| t == tag)?;
+        match eval_json(&matched.1) {
+            Ok(value) => Some(Ok(value)),
+            Err(err) => Some(Err(err)),
+        }
     }
 
     /// Avança o roteiro do `--smoke` (ver `Smoke`). Sai com 0 no PASS, 1 no FAIL.
@@ -875,8 +1361,8 @@ impl App {
         };
         let phase = smoke.phase;
         let since = smoke.phase_since.elapsed();
-        if smoke.started.elapsed() > Duration::from_secs(60) {
-            self.fail_smoke("timeout de 60s", 1);
+        if smoke.started.elapsed() > Duration::from_secs(75) {
+            self.fail_smoke("timeout de 75s", 1);
         }
         match phase {
             0 => {
@@ -905,16 +1391,16 @@ impl App {
                 }
             }
             3 => {
-                let eval = self.smoke.as_ref().and_then(|s| s.last_eval.clone());
-                if let Some((tag, value)) = eval {
-                    if tag == "tabs" {
-                        match check_state(&value, 2, 2, None) {
-                            Ok(()) => {
-                                self.set_smoke_phase(4);
-                                self.post_from_chrome(r#"{"type":"closeTab","tabId":2}"#);
-                            }
-                            Err(reason) => self.fail_smoke(&reason, 1),
+                if let Some(result) = self.smoke_take_eval("tabs") {
+                    match result.and_then(|value| {
+                        let raw = serde_json::to_string(&value).unwrap_or_default();
+                        check_state(&raw, 2, 2, None)
+                    }) {
+                        Ok(()) => {
+                            self.set_smoke_phase(4);
+                            self.post_from_chrome(r#"{"type":"closeTab","tabId":2}"#);
                         }
+                        Err(reason) => self.fail_smoke(&reason, 1),
                     }
                 }
             }
@@ -928,18 +1414,18 @@ impl App {
                 }
             }
             5 => {
-                let eval = self.smoke.as_ref().and_then(|s| s.last_eval.clone());
-                if let Some((tag, value)) = eval {
-                    if tag == "after-close" {
-                        match check_state(&value, 1, 1, Some("https://example.com")) {
-                            Ok(()) => {
-                                self.set_smoke_phase(6);
-                                self.post_from_chrome(
-                                    r#"{"type":"navigate","url":"javascript:alert(1)"}"#,
-                                );
-                            }
-                            Err(reason) => self.fail_smoke(&reason, 1),
+                if let Some(result) = self.smoke_take_eval("after-close") {
+                    match result.and_then(|value| {
+                        let raw = serde_json::to_string(&value).unwrap_or_default();
+                        check_state(&raw, 1, 1, Some("https://example.com"))
+                    }) {
+                        Ok(()) => {
+                            self.set_smoke_phase(6);
+                            self.post_from_chrome(
+                                r#"{"type":"navigate","url":"javascript:alert(1)"}"#,
+                            );
                         }
+                        Err(reason) => self.fail_smoke(&reason, 1),
                     }
                 }
             }
@@ -953,37 +1439,138 @@ impl App {
                 }
             }
             7 => {
-                let eval = self.smoke.as_ref().and_then(|s| s.last_eval.clone());
-                if let Some((tag, value)) = eval {
-                    if tag == "blocked" {
-                        let parsed: Option<serde_json::Value> = eval_json(&value).ok();
-                        let status = parsed
-                            .as_ref()
-                            .and_then(|v| v.get("status"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let tabs_ok = parsed
-                            .as_ref()
-                            .and_then(|v| v.get("tabs"))
-                            .and_then(|t| t.as_array())
-                            .map(|t| t.len() == 1)
-                            .unwrap_or(false);
-                        if status.contains("bloqueado") && tabs_ok {
-                            let title = self
-                                .tabs
-                                .iter()
-                                .find(|t| Some(t.id) == self.active)
-                                .map(tab_title)
-                                .unwrap_or_default();
-                            println!(
-                                "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + netd-proxy (port={}, tabs={}, title={title:?}, status={status:?})",
-                                self.proxy_port,
-                                self.tabs.len()
-                            );
-                            std::process::exit(0);
-                        }
-                        self.fail_smoke(&format!("esperava status de bloqueio, veio {value}"), 1);
+                if let Some(result) = self.smoke_take_eval("blocked") {
+                    let parsed = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let status = parsed
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tabs_ok = parsed
+                        .get("tabs")
+                        .and_then(|t| t.as_array())
+                        .map(|t| t.len() == 1)
+                        .unwrap_or(false);
+                    if !(status.contains("bloqueado") && tabs_ok) {
+                        self.fail_smoke(&format!("esperava status de bloqueio, veio {parsed}"), 1);
                     }
+                    // v2.2: `.onion` com Tor desligado abre o prompt, sem navegar.
+                    self.set_smoke_phase(8);
+                    let msg = format!(
+                        r#"{{"type":"navigate","url":"{}"}}"#,
+                        SMOKE_ONION_HOST
+                    );
+                    self.post_from_chrome(&msg);
+                }
+            }
+            8 => {
+                if since >= Duration::from_millis(700) {
+                    if self.dialog_mode != DialogMode::Prompt {
+                        self.fail_smoke("prompt do Tor não abriu para .onion", 1);
+                    }
+                    if self.pending_nav.is_none() {
+                        self.fail_smoke("navegação .onion não ficou pendente", 1);
+                    }
+                    self.set_smoke_phase(9);
+                    self.eval_dialog(
+                        "dialog-prompt",
+                        "JSON.stringify(window.__oni && window.__oni.dialog ? window.__oni.dialog.getState() : null)",
+                    );
+                }
+            }
+            9 => {
+                if let Some(result) = self.smoke_take_eval("dialog-prompt") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let mode = value.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = value.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                    let active_url = self
+                        .tabs
+                        .iter()
+                        .find(|t| Some(t.id) == self.active)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    if mode != "prompt" || host != SMOKE_ONION_HOST {
+                        self.fail_smoke(&format!("diálogo inesperado: {value}"), 1);
+                    }
+                    if !active_url.starts_with("https://example.com") {
+                        self.fail_smoke(&format!("aba navegou para .onion sem Tor: {active_url}"), 1);
+                    }
+                    if !matches!(self.tor_state, TorState::Off) {
+                        self.fail_smoke("motor Tor não deveria estar ligado", 1);
+                    }
+                    // Cancela pelo IPC real do diálogo.
+                    self.set_smoke_phase(10);
+                    self.post_from_dialog(r#"{"type":"torDialog","action":"cancel"}"#);
+                }
+            }
+            10 => {
+                if since >= Duration::from_millis(600) {
+                    if self.dialog_mode != DialogMode::Hidden || self.pending_nav.is_some() {
+                        self.fail_smoke("cancelar no prompt não fechou o diálogo", 1);
+                    }
+                    if !self.status.contains("cancelado") {
+                        self.fail_smoke(&format!("status após cancelar: {:?}", self.status), 1);
+                    }
+                    // Carregar: prompt -> progresso -> cancelar para o motor.
+                    self.set_smoke_phase(11);
+                    let msg = format!(
+                        r#"{{"type":"navigate","url":"{}"}}"#,
+                        SMOKE_ONION_HOST
+                    );
+                    self.post_from_chrome(&msg);
+                }
+            }
+            11 => {
+                if since >= Duration::from_millis(600) {
+                    if self.dialog_mode != DialogMode::Prompt {
+                        self.fail_smoke("prompt não reabriu para .onion", 1);
+                    }
+                    self.set_smoke_phase(12);
+                    self.post_from_dialog(r#"{"type":"torDialog","action":"load","dontAsk":false}"#);
+                }
+            }
+            12 => {
+                if since >= Duration::from_millis(700) {
+                    if self.dialog_mode != DialogMode::Progress {
+                        self.fail_smoke(
+                            &format!("esperava diálogo em progresso, veio {:?} (tor={:?})", self.dialog_mode, self.tor_state),
+                            1,
+                        );
+                    }
+                    if !matches!(self.tor_state, TorState::Starting { .. }) {
+                        self.fail_smoke(&format!("motor Tor não iniciou: {:?}", self.tor_state), 1);
+                    }
+                    self.set_smoke_phase(13);
+                    self.post_from_dialog(r#"{"type":"torDialog","action":"cancel"}"#);
+                }
+            }
+            13 => {
+                if since >= Duration::from_millis(700) {
+                    if self.dialog_mode != DialogMode::Hidden || self.pending_nav.is_some() {
+                        self.fail_smoke("cancelar o progresso não fechou o diálogo", 1);
+                    }
+                    if matches!(self.tor_state, TorState::Ready) {
+                        self.fail_smoke("motor Tor ficou pronto após cancelar", 1);
+                    }
+                    let title = self
+                        .tabs
+                        .iter()
+                        .find(|t| Some(t.id) == self.active)
+                        .map(tab_title)
+                        .unwrap_or_default();
+                    println!(
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel (port={}, tabs={}, title={title:?}, status={:?})",
+                        self.proxy_port,
+                        self.tabs.len(),
+                        self.status
+                    );
+                    std::process::exit(0);
                 }
             }
             _ => {}
@@ -1074,6 +1661,10 @@ mod tests {
         assert!(!chrome_ipc_source_ok("https://evil.example/"));
         assert!(!chrome_ipc_source_ok("http://oni.start"));
 
+        assert!(dialog_ipc_source_ok("about:blank"));
+        assert!(dialog_ipc_source_ok("data:text/html,<p>x</p>"));
+        assert!(!dialog_ipc_source_ok("https://evil.example/"));
+
         assert!(content_ipc_source_ok("https://example.com/page"));
         assert!(content_ipc_source_ok("http://localhost:8080/"));
         assert!(content_ipc_source_ok("http://oni.start"));
@@ -1092,5 +1683,65 @@ mod tests {
         assert!(!is_onion_url("https://onion.com/"));
         assert!(!is_onion_url("https://example.com/foo.onion"));
         assert!(!is_onion_url("not a url"));
+    }
+
+    #[test]
+    fn onion_bare_input_defaults_to_http_but_keeps_explicit_https() {
+        match normalize_browser_input(SMOKE_ONION_HOST) {
+            NavDecision::Navigate(url) => {
+                assert_eq!(url, format!("http://{SMOKE_ONION_HOST}/"));
+            }
+            other => panic!("esperava navegação, veio {other:?}"),
+        }
+        match normalize_browser_input(&format!("https://{SMOKE_ONION_HOST}/x")) {
+            NavDecision::Navigate(url) => {
+                assert!(url.starts_with("https://"));
+                assert!(url.contains(SMOKE_ONION_HOST));
+            }
+            other => panic!("esperava navegação, veio {other:?}"),
+        }
+        match normalize_browser_input("https://example.com/") {
+            NavDecision::Navigate(url) => assert_eq!(url, "https://example.com/"),
+            other => panic!("esperava navegação, veio {other:?}"),
+        }
+        assert!(matches!(
+            normalize_browser_input("javascript:alert(1)"),
+            NavDecision::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn smoke_onion_host_is_valid_v3() {
+        assert_eq!(SMOKE_ONION_HOST.trim_end_matches(".onion").len(), 56);
+        assert!(is_onion_v3_host(SMOKE_ONION_HOST));
+        assert!(is_onion_url(&format!("http://{SMOKE_ONION_HOST}/")));
+    }
+
+    #[test]
+    fn tor_decision_matrix() {
+        // (onion, route_all, clearnet_http) -> precisa de Tor?
+        assert!(needs_tor(true, false, false));
+        assert!(needs_tor(true, false, true));
+        assert!(needs_tor(true, true, true));
+        assert!(!needs_tor(false, false, true));
+        assert!(needs_tor(false, true, true));
+        assert!(!needs_tor(false, true, false));
+        assert!(!needs_tor(false, false, false));
+    }
+
+    #[test]
+    fn host_of_extracts_host() {
+        assert_eq!(host_of("https://Example.COM:8443/x"), "example.com");
+        assert_eq!(host_of("http://abc.onion./"), "abc.onion");
+        assert_eq!(host_of("not a url"), "not a url");
+    }
+
+    #[test]
+    fn clearnet_http_detection() {
+        assert!(is_clearnet_http("https://example.com/"));
+        assert!(is_clearnet_http("http://abc.onion/"));
+        assert!(!is_clearnet_http("about:blank"));
+        assert!(!is_clearnet_http("javascript:alert(1)"));
+        assert!(!is_clearnet_http("not a url"));
     }
 }

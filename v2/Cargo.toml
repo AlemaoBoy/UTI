@@ -1,6 +1,6 @@
 [package]
 name = "oni-v2"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "oni browser v2 — WebView2 lab shell with local SOCKS5 proxy, on-demand Arti Tor, internal pages and native AI"
 

@@ -4,6 +4,28 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.2] — 2026-12-25 — Motor Tor sob demanda
+
+### Adicionado
+- Diálogo nativo do motor Tor (`v2/ui/dialog.html`): prompt
+  "Endereço .onion — carregar motor Tor?" com `[Carregar]` / `[Cancelar]` e
+  checkbox "não perguntar nesta sessão", tela de progresso
+  ("Conectando ao Tor… N%") e tela de erro com `[Tentar novamente]`.
+- Chip de status do Tor no chrome (`Tor: desligado` / `N%` / `pronto` / `erro`):
+  clique inicia, cancela ou desliga o motor; toast de status diferencia avisos
+  e erros.
+- Navegação `.onion` com motor desligado é cancelada antes de qualquer DNS/socket
+  e abre o prompt; `[Carregar]` inicia o Arti sob demanda e, ao ficar pronto, a
+  navegação pendente é retomada. `[Cancelar]` no prompt ou no progresso para o
+  motor e não navega. "não perguntar nesta sessão" passa a iniciar o Tor
+  automaticamente para `.onion` seguintes.
+- `route_clearnet_via_tor` (tudo pelo Tor) fail-closed: clearnet exige motor
+  pronto; sem Tor, a navegação também é cancelada e enfileirada até o prompt.
+- IPC do diálogo validado por origem (`about:blank`/`data:text/html`) e teto de
+  2 KiB; payloads de script escapam `<`, `>`, `&`, U+2028 e U+2029.
+- `--smoke` estendido: `.onion` sem Tor abre o prompt sem navegar; cancelar
+  fecha o diálogo; carregar mostra progresso e cancelar derruba o motor.
+
 ## [v2.1] — 2026-12-25 — Segurança base
 
 ### Adicionado
