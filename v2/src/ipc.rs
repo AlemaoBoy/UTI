@@ -160,6 +160,15 @@ pub enum InternalRequest {
         host: String,
         kind: String,
     },
+    AdblockToggle(bool),
+    AdblockAllow(String),
+    AdblockRemove(String),
+    AdblockSourceToggle {
+        id: String,
+        enabled: bool,
+    },
+    AdblockUpdate,
+    AdblockReset,
 }
 
 /// Parse de mensagens `type: "internal"` emitidas pelas páginas do `oni-about`.
@@ -207,8 +216,66 @@ pub fn parse_internal_request(body: &str) -> Option<InternalRequest> {
             let kind = valid_permission_field(value.get("kind")?.as_str()?, 64)?;
             Some(InternalRequest::PermissionClear { host, kind })
         }
+        "adblockToggle" => Some(InternalRequest::AdblockToggle(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "adblockAllow" => Some(InternalRequest::AdblockAllow(valid_adblock_host(
+            value.get("host")?.as_str()?,
+        )?)),
+        "adblockRemove" => Some(InternalRequest::AdblockRemove(valid_adblock_host(
+            value.get("host")?.as_str()?,
+        )?)),
+        "adblockSourceToggle" => {
+            let id = valid_adblock_source_id(value.get("id")?.as_str()?)?;
+            let enabled = value.get("enabled")?.as_bool()?;
+            Some(InternalRequest::AdblockSourceToggle { id, enabled })
+        }
+        "adblockUpdate" => Some(InternalRequest::AdblockUpdate),
+        "adblockReset" => Some(InternalRequest::AdblockReset),
         _ => None,
     }
+}
+
+/// Host da allowlist: normalizado (trim, pontos das pontas, minúsculas),
+/// limitado a 253 caracteres, só rótulos DNS válidos (sem path, espaço,
+/// controle ou `..`).
+fn valid_adblock_host(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || host.contains("..") {
+        return None;
+    }
+    let valid_labels = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    if valid_labels {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+/// Id de fonte de lista: mesmo formato aceito pelo `oni-adblock`
+/// (alfanumérico ASCII, `-`, `_`, `.`, até 64 caracteres, sem `..`).
+fn valid_adblock_source_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(id.to_string())
 }
 
 /// Campo textual de permissão (`host`/`kind`): não vazio, limitado e sem
@@ -525,6 +592,35 @@ mod tests {
                 kind: "microfone".into(),
             })
         );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockToggle","enabled":false}"#),
+            Some(InternalRequest::AdblockToggle(false))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockAllow","host":" Example.COM. "}"#),
+            Some(InternalRequest::AdblockAllow("example.com".into()))
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockRemove","host":"ads.example.com"}"#),
+            Some(InternalRequest::AdblockRemove("ads.example.com".into()))
+        );
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"adblockSourceToggle","id":"easylist","enabled":true}"#
+            ),
+            Some(InternalRequest::AdblockSourceToggle {
+                id: "easylist".into(),
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockUpdate"}"#),
+            Some(InternalRequest::AdblockUpdate)
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockReset"}"#),
+            Some(InternalRequest::AdblockReset)
+        );
     }
 
     #[test]
@@ -588,6 +684,61 @@ mod tests {
             parse_internal_request(
                 r#"{"type":"internal","action":"permissionClear","host":"example.com"}"#
             ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockToggle"}"#),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockToggle","enabled":"no"}"#),
+            None
+        );
+        for host in [
+            "",
+            "   ",
+            "exa mple.com",
+            "example.com/path",
+            "https://example.com",
+            "a..b",
+            "-bad.example.com",
+            "bad-.example.com",
+            "exa\u{0}mple.com",
+            &format!("{}.com", "a".repeat(64)),
+        ] {
+            let msg = format!(
+                r#"{{"type":"internal","action":"adblockAllow","host":"{}"}}"#,
+                host.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            assert_eq!(parse_internal_request(&msg), None, "host aceito: {host:?}");
+            let msg = format!(
+                r#"{{"type":"internal","action":"adblockRemove","host":"{}"}}"#,
+                host.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            assert_eq!(parse_internal_request(&msg), None, "host aceito: {host:?}");
+        }
+        assert_eq!(
+            parse_internal_request(r#"{"type":"internal","action":"adblockAllow"}"#),
+            None
+        );
+        for id in ["", "  ", "a b", "a/b", "a..b", "..", "a\u{7f}"] {
+            let msg = format!(
+                r#"{{"type":"internal","action":"adblockSourceToggle","id":"{}","enabled":true}}"#,
+                id
+            );
+            assert_eq!(parse_internal_request(&msg), None, "id aceito: {id:?}");
+        }
+        assert_eq!(
+            parse_internal_request(
+                r#"{"type":"internal","action":"adblockSourceToggle","id":"easylist"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_internal_request(&format!(
+                r#"{{"type":"internal","action":"adblockSourceToggle","id":"{}","enabled":true}}"#,
+                "a".repeat(65)
+            )),
             None
         );
     }

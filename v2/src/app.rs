@@ -33,10 +33,11 @@ use webview2_com::{take_pwstr, NavigationCompletedEventHandler, PermissionReques
 use windows_core::{BOOL, PWSTR};
 
 use oni_about::{
-    Data as AboutData, DownloadRow, HistoryRow, PermissionRow, TorStateView,
+    AdblockBlockedView, AdblockHostRow, AdblockSourceRow, AdblockStatsView, Data as AboutData,
+    DownloadRow, HistoryRow, PermissionRow, TorStateView,
 };
 use oni_config::{ConfigStore, Settings};
-use oni_netd::{Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
+use oni_netd::{ListsUpdateReport, Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
 use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDecision};
 use oni_store::HistoryStore;
 
@@ -391,6 +392,13 @@ pub struct AboutState {
     pub history: Vec<HistoryRow>,
     pub downloads: Vec<DownloadRow>,
     pub permissions: Vec<PermissionRow>,
+    pub adblock_enabled: bool,
+    pub adblock_stats: AdblockStatsView,
+    pub adblock_allowlist: Vec<String>,
+    pub adblock_sources: Vec<AdblockSourceRow>,
+    pub adblock_update_status: Option<String>,
+    pub adblock_update_ok: Option<bool>,
+    pub adblock_last_error: Option<String>,
 }
 
 impl AboutState {
@@ -406,8 +414,51 @@ impl AboutState {
             history: self.history.clone(),
             downloads: self.downloads.clone(),
             permissions: self.permissions.clone(),
+            adblock_enabled: self.adblock_enabled,
+            adblock_stats: self.adblock_stats.clone(),
+            adblock_allowlist: self.adblock_allowlist.clone(),
+            adblock_sources: self.adblock_sources.clone(),
+            adblock_update_status: self.adblock_update_status.clone(),
+            adblock_update_ok: self.adblock_update_ok,
+            adblock_last_error: self.adblock_last_error.clone(),
         }
     }
+}
+
+/// Converte os contadores do engine (`oni-adblock`) para a view pura do `oni-about`.
+fn adblock_stats_view(stats: oni_adblock::Stats) -> AdblockStatsView {
+    AdblockStatsView {
+        blocked_total: stats.blocked_total,
+        allowed_exceptions: stats.allowed_exceptions,
+        rules_total: stats.rules_total,
+        cosmetic_skipped: stats.cosmetic_skipped,
+        invalid_skipped: stats.invalid_skipped,
+        by_host: stats
+            .by_host
+            .into_iter()
+            .map(|(host, blocked)| AdblockHostRow { host, blocked })
+            .collect(),
+        last_blocked: stats.last_blocked.map(|log| AdblockBlockedView {
+            url: log.url,
+            rule: log.rule,
+            at_ms: log.at_ms,
+        }),
+    }
+}
+
+/// Converte as fontes de lista (`oni-adblock`) para a view pura do `oni-about`.
+fn adblock_source_rows(sources: Vec<oni_adblock::ListSource>) -> Vec<AdblockSourceRow> {
+    sources
+        .into_iter()
+        .map(|src| AdblockSourceRow {
+            id: src.id,
+            name: src.name,
+            url: src.url,
+            enabled: src.enabled,
+            last_updated_ms: src.last_updated_ms,
+            last_status: src.last_status,
+        })
+        .collect()
 }
 
 /// Resposta HTTP do protocolo `oni` para uma requisição do WebView.
@@ -585,6 +636,10 @@ pub enum UserEvent {
     Eval { tag: String, value: String },
     /// Estado do motor Tor emitido pelo `oni-netd`.
     TorState(TorState),
+    /// Atualização das listas do adblock iniciada no `oni-netd`.
+    AdblockUpdateStarted,
+    /// Atualização das listas do adblock concluída (sucesso ou falha).
+    AdblockUpdateFinished(ListsUpdateReport),
     /// Resultado final de uma navegação da aba (COM `NavigationCompleted`).
     NavigationDone {
         tab_id: u64,
@@ -916,6 +971,7 @@ pub struct Smoke {
     pub saw_history_load: bool,
     pub saw_downloads_load: bool,
     pub saw_permissions_load: bool,
+    pub saw_adblock_load: bool,
     pub saw_error_load: bool,
     pub last_eval: Option<(String, String)>,
 }
@@ -934,6 +990,7 @@ impl Smoke {
             saw_history_load: false,
             saw_downloads_load: false,
             saw_permissions_load: false,
+            saw_adblock_load: false,
             saw_error_load: false,
             last_eval: None,
         }
@@ -987,6 +1044,46 @@ fn check_state(
         }
     }
     Ok(())
+}
+
+/// Handshake SOCKS5 mínimo (sem auth, CONNECT por domínio) usado pelo `--smoke`
+/// para conferir o bloqueio do adblock direto no proxy local, sem tocar a rede.
+fn smoke_socks_connect(port: u16, host: &str, target_port: u16) -> std::io::Result<u8> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(&[0x05, 0x01, 0x00])?;
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting)?;
+    if greeting != [0x05, 0x00] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("saudação SOCKS5 inesperada: {greeting:?}"),
+        ));
+    }
+    let host_bytes = host.as_bytes();
+    if host_bytes.is_empty() || host_bytes.len() > 255 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "host inválido para CONNECT",
+        ));
+    }
+    let mut request = Vec::with_capacity(7 + host_bytes.len());
+    request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    request.extend_from_slice(host_bytes);
+    request.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&request)?;
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply)?;
+    if reply[0] != 0x05 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("resposta SOCKS5 inesperada: {reply:?}"),
+        ));
+    }
+    Ok(reply[1])
 }
 
 pub struct App {
@@ -1087,9 +1184,17 @@ impl App {
         let netd = Netd::start(
             NetdBuilder::new(&data_dir)
                 .route_clearnet_via_tor(route_all)
+                .adblock_enabled(settings.adblock.enabled)
+                .adblock_allowlist(settings.adblock.allowlist.clone())
                 .on_event(move |ev| {
-                    let NetdEvent::TorState(state) = ev;
-                    let _ = event_proxy.send_event(UserEvent::TorState(state));
+                    let event = match ev {
+                        NetdEvent::TorState(state) => UserEvent::TorState(state),
+                        NetdEvent::AdblockUpdateStarted => UserEvent::AdblockUpdateStarted,
+                        NetdEvent::AdblockUpdateFinished(report) => {
+                            UserEvent::AdblockUpdateFinished(report)
+                        }
+                    };
+                    let _ = event_proxy.send_event(event);
                 }),
         )
         .map_err(|e| format!("oni-netd: {e}"))?;
@@ -1167,6 +1272,13 @@ impl App {
             history: about_history.clone(),
             downloads: Vec::new(),
             permissions: about_permissions,
+            adblock_enabled: settings.adblock.enabled,
+            adblock_stats: AdblockStatsView::default(),
+            adblock_allowlist: settings.adblock.allowlist.clone(),
+            adblock_sources: Vec::new(),
+            adblock_update_status: None,
+            adblock_update_ok: None,
+            adblock_last_error: None,
         }));
 
         let mut app = Self {
@@ -1200,6 +1312,7 @@ impl App {
             downloads_dir,
             permissions: Arc::new(Mutex::new(permissions_store)),
         };
+        app.sync_about();
         app.open_tab(&start_url, true);
         if let Some(url) = startup_tor_url {
             let _ = proxy.send_event(UserEvent::StartupTor { url });
@@ -1386,6 +1499,21 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        guard.adblock_enabled = self.netd_handle.adblock_enabled();
+        guard.adblock_stats = adblock_stats_view(self.netd_handle.adblock_stats());
+        guard.adblock_allowlist = self.netd_handle.adblock_allowlist();
+        guard.adblock_sources = adblock_source_rows(self.netd_handle.adblock_sources());
+        guard.adblock_last_error = self.netd_handle.adblock_last_error();
+        if self.netd_handle.adblock_updating() {
+            guard.adblock_update_status = Some("Atualizando listas via Tor…".to_string());
+            guard.adblock_update_ok = None;
+        } else if let Some(report) = self.netd_handle.adblock_last_update() {
+            guard.adblock_update_status = Some(report.message);
+            guard.adblock_update_ok = Some(report.ok);
+        } else {
+            guard.adblock_update_status = None;
+            guard.adblock_update_ok = None;
+        }
     }
 
     /// Reconstrói o instantâneo do histórico exibido nas páginas internas
@@ -1818,6 +1946,11 @@ impl App {
             self.activate_internal(id, false);
         }
         self.status.clear();
+        // Página interna: sincroniza o snapshot antes do request ao protocolo
+        // `oni` (o handler lê `about_state` direto, sem esperar UserEvent).
+        if url.starts_with("oni://") {
+            self.sync_about();
+        }
         if let Some(idx) = self.active_index() {
             let tab = &mut self.tabs[idx];
             let load_target = loadable_url(url);
@@ -1844,6 +1977,9 @@ impl App {
 
     fn reload_active(&mut self) {
         if let Some(idx) = self.active_index() {
+            if self.tabs[idx].url.starts_with("oni://") {
+                self.sync_about();
+            }
             let tab = &mut self.tabs[idx];
             tab.loading = true;
             let _ = tab.webview.reload();
@@ -2027,6 +2163,79 @@ impl App {
                 self.refresh_active_internal();
                 self.push_state();
             }
+            InternalRequest::AdblockToggle(enabled) => {
+                match self.config.update(|settings| {
+                    settings.adblock.enabled = enabled;
+                }) {
+                    Ok(()) => {
+                        self.netd_handle.set_adblock_enabled(enabled);
+                        self.status.clear();
+                    }
+                    Err(err) => {
+                        self.status = format!("Falha ao salvar configuração: {err}");
+                    }
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::AdblockAllow(host) => {
+                let added = self.netd_handle.adblock_allow_site(&host);
+                let allowlist = self.netd_handle.adblock_allowlist();
+                match self.config.update(|settings| {
+                    settings.adblock.allowlist = allowlist;
+                }) {
+                    Ok(()) if added => {
+                        self.status = format!("Site liberado no adblock: {host}");
+                    }
+                    Ok(()) => self.status.clear(),
+                    Err(err) => {
+                        self.status = format!("Falha ao salvar configuração: {err}");
+                    }
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::AdblockRemove(host) => {
+                let removed = self.netd_handle.adblock_remove_site(&host);
+                let allowlist = self.netd_handle.adblock_allowlist();
+                match self.config.update(|settings| {
+                    settings.adblock.allowlist = allowlist;
+                }) {
+                    Ok(()) if removed => {
+                        self.status = format!("Site removido da allowlist: {host}");
+                    }
+                    Ok(()) => self.status.clear(),
+                    Err(err) => {
+                        self.status = format!("Falha ao salvar configuração: {err}");
+                    }
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::AdblockSourceToggle { id, enabled } => {
+                match self.netd_handle.set_adblock_source_enabled(&id, enabled) {
+                    Ok(()) => self.status.clear(),
+                    Err(err) => self.status = format!("Lista de filtros inválida: {err}"),
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::AdblockUpdate => {
+                self.netd_handle.update_adblock_lists();
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::AdblockReset => {
+                self.netd_handle.adblock_reset_stats();
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
         }
     }
 
@@ -2080,6 +2289,11 @@ impl App {
             LoadPhase::Started => {
                 tab.loading = true;
                 tab.title.clear();
+                // Páginas internas leem o snapshot no request do protocolo
+                // `oni`; sincroniza antes para refletir contadores atuais.
+                if tab_url.starts_with("oni://") {
+                    self.sync_about();
+                }
             }
             LoadPhase::Finished => {
                 tab.loading = false;
@@ -2097,6 +2311,8 @@ impl App {
                         smoke.saw_downloads_load = true;
                     } else if tab_url == "oni://permissoes" {
                         smoke.saw_permissions_load = true;
+                    } else if tab_url == "oni://adblock" {
+                        smoke.saw_adblock_load = true;
                     } else if tab_url.starts_with("oni://error") {
                         smoke.saw_error_load = true;
                     }
@@ -2253,6 +2469,17 @@ impl App {
                 }
             }
             UserEvent::TorState(state) => self.handle_tor_state(state),
+            UserEvent::AdblockUpdateStarted => {
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            UserEvent::AdblockUpdateFinished(report) => {
+                self.status = format!("Adblock: {}", report.message);
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
             UserEvent::NavigationDone {
                 tab_id,
                 success,
@@ -2446,8 +2673,8 @@ impl App {
         };
         let phase = smoke.phase;
         let since = smoke.phase_since.elapsed();
-        if smoke.started.elapsed() > Duration::from_secs(140) {
-            self.fail_smoke("timeout de 140s", 1);
+        if smoke.started.elapsed() > Duration::from_secs(180) {
+            self.fail_smoke("timeout de 180s", 1);
         }
         match phase {
             0 => {
@@ -3111,9 +3338,320 @@ impl App {
                     if !text.contains("oni-smoke") || !text.contains("concluído") {
                         self.fail_smoke(&format!("download não listado em oni://downloads: {text}"), 1);
                     }
+                    // v2.5: adblock de rede — página interna, bloqueio real no
+                    // proxy local, allowlist, toggle, fontes e reset via IPC.
+                    self.set_smoke_phase(42);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://adblock"}"#);
+                }
+            }
+            42 => {
+                let (url, _, loading) = self.active_tab_summary();
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_adblock_load);
+                if url == "oni://adblock" && saw && !loading {
+                    self.set_smoke_phase(43);
+                    self.eval_tab(
+                        "dom-adblock-empty",
+                        "JSON.stringify({h1:(document.querySelector('h1')||{}).textContent||'',hasForm:!!document.getElementById('adblock-allow-form'),toggleChecked:(document.getElementById('adblock-toggle')||{}).checked===true,sources:document.querySelectorAll('[data-adblock-source]').length,href:location.href,text:document.body.innerText})",
+                    );
+                } else if since >= Duration::from_secs(10) {
+                    self.fail_smoke(
+                        &format!("oni://adblock não abriu (url={url:?}, saw={saw}, loading={loading})"),
+                        1,
+                    );
+                }
+            }
+            43 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-empty") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let has_form = value.get("hasForm").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let toggle_checked = value
+                        .get("toggleChecked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let sources = value.get("sources").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let href = value.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if h1 != "Adblock"
+                        || !has_form
+                        || !toggle_checked
+                        || sources < 3
+                        || !href.starts_with("http://oni.adblock")
+                        || !text.contains("Atualizar listas via Tor")
+                    {
+                        self.fail_smoke(
+                            &format!(
+                                "página oni://adblock inicial inesperada: h1={h1:?} hasForm={has_form} toggle={toggle_checked} sources={sources} href={href:?}"
+                            ),
+                            1,
+                        );
+                    }
+                    let before = self.netd_handle.adblock_stats();
+                    let expected = before.blocked_total + 1;
+                    match smoke_socks_connect(self.proxy_port, "doubleclick.net", 443) {
+                        Ok(reply) if reply == 0x02 => {}
+                        Ok(reply) => self.fail_smoke(
+                            &format!("CONNECT doubleclick.net deveria ser bloqueado (REP=0x{reply:02x})"),
+                            1,
+                        ),
+                        Err(err) => self.fail_smoke(
+                            &format!("falha no CONNECT SOCKS5 de teste: {err}"),
+                            1,
+                        ),
+                    }
+                    let after = self.netd_handle.adblock_stats();
+                    if after.blocked_total != expected {
+                        self.fail_smoke(
+                            &format!(
+                                "contador do adblock não subiu: antes={} depois={}",
+                                before.blocked_total, after.blocked_total
+                            ),
+                            1,
+                        );
+                    }
+                    if !after.by_host.contains_key("doubleclick.net") {
+                        self.fail_smoke(
+                            &format!(
+                                "by_host sem doubleclick.net: {:?}",
+                                after.by_host.keys().collect::<Vec<_>>()
+                            ),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(44);
+                    self.post_from_chrome(r#"{"type":"reload"}"#);
+                }
+            }
+            44 => {
+                if since >= Duration::from_millis(800) {
+                    self.set_smoke_phase(45);
+                    self.eval_tab(
+                        "dom-adblock-blocked",
+                        "JSON.stringify({text:document.body.innerText})",
+                    );
+                }
+            }
+            45 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-blocked") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("doubleclick.net") || !text.contains("Bloqueados") {
+                        self.fail_smoke(&format!("DOM de oni://adblock sem o bloqueio: {text}"), 1);
+                    }
+                    self.set_smoke_phase(46);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockAllow","host":"Example.COM"}"#,
+                    );
+                }
+            }
+            46 => {
+                if since >= Duration::from_millis(800) {
+                    let settings = self.config.settings();
+                    let cfg = settings.adblock.allowlist.clone();
+                    let live = self.netd_handle.adblock_allowlist();
+                    if cfg != vec!["example.com".to_string()] || live != cfg {
+                        self.fail_smoke(
+                            &format!("allowlist não persistiu: config={cfg:?} motor={live:?}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(47);
+                    self.eval_tab(
+                        "dom-adblock-allow",
+                        "JSON.stringify({text:document.body.innerText,rows:document.querySelectorAll('[data-adblock-remove]').length})",
+                    );
+                }
+            }
+            47 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-allow") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let rows = value.get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if !text.contains("example.com") || rows != 1 {
+                        self.fail_smoke(
+                            &format!("allowlist não apareceu em oni://adblock: rows={rows}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(48);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockToggle","enabled":false}"#,
+                    );
+                }
+            }
+            48 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg_off = !self.config.settings().adblock.enabled;
+                    let live_off = !self.netd_handle.adblock_enabled();
+                    if !cfg_off || !live_off {
+                        self.fail_smoke(
+                            &format!(
+                                "adblockToggle off não aplicou: config={cfg_off} motor={live_off}"
+                            ),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(49);
+                    self.eval_tab(
+                        "dom-adblock-off",
+                        "JSON.stringify({text:document.body.innerText,toggleChecked:(document.getElementById('adblock-toggle')||{}).checked===true})",
+                    );
+                }
+            }
+            49 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-off") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let checked = value
+                        .get("toggleChecked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if !text.contains("Desligado") || checked {
+                        self.fail_smoke(
+                            &format!("página não refletiu adblock desligado: checked={checked}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(50);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockToggle","enabled":true}"#,
+                    );
+                }
+            }
+            50 => {
+                if since >= Duration::from_millis(800) {
+                    if !self.netd_handle.adblock_enabled()
+                        || !self.config.settings().adblock.enabled
+                    {
+                        self.fail_smoke("adblockToggle on não restaurou", 1);
+                    }
+                    self.set_smoke_phase(51);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockSourceToggle","id":"easylist","enabled":false}"#,
+                    );
+                }
+            }
+            51 => {
+                if since >= Duration::from_millis(800) {
+                    let disabled = self
+                        .netd_handle
+                        .adblock_sources()
+                        .iter()
+                        .any(|s| s.id == "easylist" && !s.enabled);
+                    if !disabled {
+                        self.fail_smoke(
+                            &format!(
+                                "adblockSourceToggle não desligou easylist: {:?}",
+                                self.netd_handle
+                                    .adblock_sources()
+                                    .iter()
+                                    .map(|s| (s.id.clone(), s.enabled))
+                                    .collect::<Vec<_>>()
+                            ),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(52);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockSourceToggle","id":"easylist","enabled":true}"#,
+                    );
+                }
+            }
+            52 => {
+                if since >= Duration::from_millis(800) {
+                    let enabled = self
+                        .netd_handle
+                        .adblock_sources()
+                        .iter()
+                        .any(|s| s.id == "easylist" && s.enabled);
+                    if !enabled {
+                        self.fail_smoke("adblockSourceToggle não religou easylist", 1);
+                    }
+                    self.set_smoke_phase(53);
+                    self.post_from_tab(r#"{"type":"internal","action":"adblockReset"}"#);
+                }
+            }
+            53 => {
+                if since >= Duration::from_millis(800) {
+                    let stats = self.netd_handle.adblock_stats();
+                    if stats.blocked_total != 0
+                        || !stats.by_host.is_empty()
+                        || stats.last_blocked.is_some()
+                    {
+                        self.fail_smoke(
+                            &format!(
+                                "adblockReset não zerou: total={} hosts={}",
+                                stats.blocked_total,
+                                stats.by_host.len()
+                            ),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(54);
+                    self.eval_tab(
+                        "dom-adblock-reset",
+                        "JSON.stringify({text:document.body.innerText})",
+                    );
+                }
+            }
+            54 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-reset") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("Nenhuma requisição bloqueada ainda.") {
+                        self.fail_smoke(&format!("DOM não refletiu contador zerado: {text}"), 1);
+                    }
+                    self.set_smoke_phase(55);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"adblockRemove","host":"example.com"}"#,
+                    );
+                }
+            }
+            55 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg = self.config.settings().adblock.allowlist.clone();
+                    let live = self.netd_handle.adblock_allowlist();
+                    if !cfg.is_empty() || !live.is_empty() {
+                        self.fail_smoke(
+                            &format!("adblockRemove não limpou: config={cfg:?} motor={live:?}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(56);
+                    self.eval_tab(
+                        "dom-adblock-removed",
+                        "JSON.stringify({text:document.body.innerText})",
+                    );
+                }
+            }
+            56 => {
+                if let Some(result) = self.smoke_take_eval("dom-adblock-removed") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.contains("Nenhum site na allowlist.") {
+                        self.fail_smoke(&format!("allowlist não ficou vazia no DOM: {text}"), 1);
+                    }
                     let title = self.active_tab_summary().1;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status
@@ -3312,6 +3850,13 @@ mod tests {
             }],
             downloads: Vec::new(),
             permissions: Vec::new(),
+            adblock_enabled: true,
+            adblock_stats: AdblockStatsView::default(),
+            adblock_allowlist: Vec::new(),
+            adblock_sources: Vec::new(),
+            adblock_update_status: None,
+            adblock_update_ok: None,
+            adblock_last_error: None,
         }));
         let response = internal_protocol_response("http://oni.version", &state);
         assert_eq!(response.status(), 200);
@@ -3497,10 +4042,19 @@ mod tests {
                 kind: "microfone".into(),
                 allowed: false,
             }],
+            adblock_enabled: false,
+            adblock_stats: AdblockStatsView::default(),
+            adblock_allowlist: vec!["example.com".into()],
+            adblock_sources: Vec::new(),
+            adblock_update_status: None,
+            adblock_update_ok: None,
+            adblock_last_error: None,
         };
         let data = state.to_data();
         assert_eq!(data.permissions.len(), 1);
         assert!(!data.permissions[0].allowed);
         assert_eq!(data.downloads.len(), 1);
+        assert!(!data.adblock_enabled);
+        assert_eq!(data.adblock_allowlist, vec!["example.com".to_string()]);
     }
 }

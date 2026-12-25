@@ -8,13 +8,15 @@
 //! motor não está pronto (fail-closed).
 
 use std::net::Ipv4Addr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use oni_adblock::{Decision, RequestInfo, RequestType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+use crate::adblock::{now_ms, AdblockState};
 use crate::tor::{BoxStream, TorEngine, TorState};
 
 pub const SOCKS_VERSION: u8 = 0x05;
@@ -129,6 +131,86 @@ pub(crate) struct ProxyContext {
     pub handshake_timeout: Duration,
     pub direct_timeout: Duration,
     pub tor_timeout: Duration,
+    pub adblock: Arc<Mutex<AdblockState>>,
+}
+
+/// Tempo que o proxy espera por bytes do cliente para inspecionar uma
+/// requisição HTTP em texto claro logo após o CONNECT.
+const HTTP_SNIFF_TIMEOUT: Duration = Duration::from_millis(150);
+/// Teto de bytes espiados para reconhecer a requisição HTTP.
+const HTTP_SNIFF_BYTES: usize = 8 * 1024;
+
+enum AdblockVerdict {
+    Allow,
+    Block,
+}
+
+/// Avalia um CONNECT contra o adblock (bloqueia se `Decision::Blocked`).
+fn check_connect_adblock(adblock: &Mutex<AdblockState>, host: &str) -> AdblockVerdict {
+    let mut guard = adblock.lock().unwrap_or_else(|poison| poison.into_inner());
+    match guard.evaluate_connect(host, now_ms()) {
+        Decision::Blocked { .. } => AdblockVerdict::Block,
+        _ => AdblockVerdict::Allow,
+    }
+}
+
+/// Extrai a URL HTTP a partir dos primeiros bytes do cliente, se forem uma
+/// requisição HTTP/1.x bem formada com cabeçalho `Host`. Retorna `None`
+/// (fail-open) para TLS ou qualquer outra coisa.
+fn parse_http_request_url(peeked: &[u8]) -> Option<String> {
+    let header_end = peeked.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&peeked[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    let method_ok = matches!(
+        method,
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH"
+    );
+    if !method_ok || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    if target.starts_with("http://") {
+        return Some(target.to_string());
+    }
+    if !target.starts_with('/') {
+        return None;
+    }
+    let mut host = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
+            host = Some(value.trim());
+            break;
+        }
+    }
+    let host = host?;
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| {
+            c.is_ascii_control() || c.is_whitespace() || !(c.is_ascii() && !matches!(c, '/' | '\\' | '@' | '#' | '?'))
+        })
+    {
+        return None;
+    }
+    Some(format!("http://{host}{target}"))
+}
+
+/// Avalia uma requisição HTTP em texto claro contra o adblock.
+fn check_http_adblock(adblock: &Mutex<AdblockState>, url: &str) -> AdblockVerdict {
+    let Some(req) = RequestInfo::new(url, None, RequestType::Document) else {
+        return AdblockVerdict::Allow;
+    };
+    let mut guard = adblock.lock().unwrap_or_else(|poison| poison.into_inner());
+    match guard.engine.evaluate(&req, now_ms()) {
+        Decision::Blocked { .. } => AdblockVerdict::Block,
+        _ => AdblockVerdict::Allow,
+    }
 }
 
 enum HandshakeAbort {
@@ -321,6 +403,12 @@ pub(crate) async fn serve_connection(mut client: TcpStream, ctx: ProxyContext) {
             Ok(Err(HandshakeAbort::Replied)) | Ok(Err(HandshakeAbort::Close)) | Err(_) => return,
         };
 
+    // Adblock de rede: bloqueia pelo hostname antes de rotear/DNS.
+    if matches!(check_connect_adblock(&ctx.adblock, &request.host), AdblockVerdict::Block) {
+        let _ = send_reply(&mut client, REP_NOT_ALLOWED).await;
+        return;
+    }
+
     let (tor_state, route_all, engine) = {
         let shared = ctx.shared.read().unwrap_or_else(|poison| poison.into_inner());
         (
@@ -367,6 +455,31 @@ pub(crate) async fn serve_connection(mut client: TcpStream, ctx: ProxyContext) {
     if send_reply(&mut client, REP_SUCCEEDED).await.is_err() {
         return;
     }
+
+    // Inspeção limitada de HTTP em texto claro: HTTPS/TLS (ClientHello) e
+    // qualquer protocolo binário passam direto sem tocar nos bytes.
+    let mut sniff = [0u8; HTTP_SNIFF_BYTES];
+    let sniffed = match tokio::time::timeout(
+        HTTP_SNIFF_TIMEOUT,
+        client.peek(&mut sniff),
+    )
+    .await
+    {
+        Ok(Ok(n)) if n > 0 => Some(n),
+        _ => None,
+    };
+    if let Some(n) = sniffed {
+        if let Some(url) = parse_http_request_url(&sniff[..n]) {
+            if matches!(check_http_adblock(&ctx.adblock, &url), AdblockVerdict::Block) {
+                let body = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = client.write_all(body).await;
+                let _ = client.shutdown().await;
+                let _ = upstream.shutdown().await;
+                return;
+            }
+        }
+    }
+
     let _ = tokio::io::copy_bidirectional(&mut client, &mut *upstream).await;
     let _ = upstream.shutdown().await;
 }

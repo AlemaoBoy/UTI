@@ -3181,6 +3181,17 @@ name = "oni-about"
 version = "0.1.0"
 
 [[package]]
+name = "oni-adblock"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "url",
+]
+
+[[package]]
 name = "oni-config"
 version = "0.1.0"
 dependencies = [
@@ -3195,9 +3206,13 @@ version = "0.1.0"
 dependencies = [
  "arti-client",
  "async-trait",
+ "native-tls",
+ "oni-adblock",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-native-tls",
  "tor-rtcompat",
+ "url",
 ]
 
 [[package]]
@@ -3218,9 +3233,10 @@ dependencies = [
 
 [[package]]
 name = "oni-v2"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "oni-about",
+ "oni-adblock",
  "oni-config",
  "oni-netd",
  "oni-policy",
@@ -4864,6 +4880,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-native-tls"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
+dependencies = [
+ "native-tls",
+ "tokio",
 ]
 
 [[package]]

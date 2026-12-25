@@ -229,8 +229,9 @@ fn slow_bootstrap_reports_progress_routes_onion_and_stops() {
     let netd = Netd::start(
         NetdBuilder::new("oni-netd-test-slow")
             .on_event(move |ev| {
-                let NetdEvent::TorState(s) = ev;
+                if let NetdEvent::TorState(s) = ev {
                     events_cb.lock().unwrap().push(s);
+                }
             })
             .engine_factory(fake_factory(template)),
     )
@@ -377,8 +378,9 @@ fn bootstrap_failure_reports_error_shuts_down_engine_and_retry_recovers() {
     let netd = Netd::start(
         NetdBuilder::new("oni-netd-test-retry")
             .on_event(move |ev| {
-                let NetdEvent::TorState(s) = ev;
+                if let NetdEvent::TorState(s) = ev {
                     events_cb.lock().unwrap().push(s);
+                }
             })
             .engine_factory(fake_factory(template)),
     )

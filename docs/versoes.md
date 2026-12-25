@@ -13,7 +13,7 @@
 | `v2.2` | Motor Tor sob demanda | `oni-netd`: proxy SOCKS5 local (CONNECT-only, loopback), roteamento `.onion`/clearnet, Arti 0.49 embutido sob demanda, estado/progresso do bootstrap, prompt "Carregar motor Tor?" + diálogo nativo, chip do Tor, cancelamento e retomada da navegação pendente | concluído |
 | `v2.3` | `about:`/`oni://` + aba inicial | `oni-about`: páginas internas (início, versão, licenças, Tor, diagnóstico de vazamento, histórico, downloads, notfound) servidas pelo protocolo `oni` local, aba inicial `oni://start`, ações internas (navegar, buscar, Tor, tudo pelo Tor, limpar histórico) | concluído |
 | `v2.4` | Essenciais de navegador | histórico UI com filtro, downloads, achar na página, zoom, páginas de erro, permissões de site | concluído |
-| `v2.5` | Adblock de rede | engine própria no proxy: listas EasyList/uBO, allowlist, contador, update via Tor | planejado |
+| `v2.5` | Adblock de rede | engine própria no proxy: listas EasyList/uBO, allowlist, contador, update via Tor | concluído |
 | `v2.6` | Configurações + anti-tracking base | menu de configurações com opções reais; cookies de terceiros, referrer, HTTPS-Only, WebRTC/QUIC/DNS | planejado |
 | `v2.7` | IA nativa — núcleo | crate `oni-ai`: `trait AiProvider` (SSE streaming + tool calling), adaptadores DeepSeek/OpenAI/Claude, painel lateral, chaves no cofre, contexto texto/DOM + logs, botão "Enviar contexto atual para a IA" | planejado |
 | `v2.8` | IA nativa — contexto e ações | screenshot da viewport (multimodal), tool calling com ferramentas nativas + confirmação, input nativo mouse/teclado (Win32); download de vídeo (spike) | planejado |

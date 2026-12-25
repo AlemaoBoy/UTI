@@ -1,6 +1,6 @@
 use super::*;
 
-const ALL_PAGES: [Page; 10] = [
+const ALL_PAGES: [Page; 11] = [
     Page::Start,
     Page::Version,
     Page::Licenses,
@@ -9,6 +9,7 @@ const ALL_PAGES: [Page; 10] = [
     Page::History,
     Page::Downloads,
     Page::Permissions,
+    Page::Adblock,
     Page::Error,
     Page::NotFound,
 ];
@@ -44,6 +45,7 @@ fn page_url_is_exact_for_every_page() {
     assert_eq!(page_url(Page::History), "oni://history");
     assert_eq!(page_url(Page::Downloads), "oni://downloads");
     assert_eq!(page_url(Page::Permissions), "oni://permissoes");
+    assert_eq!(page_url(Page::Adblock), "oni://adblock");
     assert_eq!(page_url(Page::Error), "oni://error");
     assert_eq!(page_url(Page::NotFound), "oni://notfound");
     assert_eq!(ONI_SCHEME, "oni");
@@ -60,6 +62,7 @@ fn parse_oni_url_all_pages_and_variants() {
         ("history", Page::History),
         ("downloads", Page::Downloads),
         ("permissoes", Page::Permissions),
+        ("adblock", Page::Adblock),
         ("error", Page::Error),
     ];
     for (slug, page) in pairs {
@@ -148,6 +151,7 @@ fn parse_internal_input_about_aliases() {
         ("about:downloads", "oni://downloads"),
         ("about:permissoes", "oni://permissoes"),
         ("about:permissions", "oni://permissoes"),
+        ("about:adblock", "oni://adblock"),
         ("about:start", "oni://start"),
         ("about:newtab", "oni://start"),
         ("about:home", "oni://start"),
@@ -367,6 +371,7 @@ fn assert_safe_document(html: &str, page: Page) {
         ("oni://history", "Histórico"),
         ("oni://downloads", "Downloads"),
         ("oni://permissoes", "Permissões"),
+        ("oni://adblock", "Adblock"),
         ("oni://version", "Versão"),
         ("oni://licenses", "Licenças"),
     ];
@@ -476,6 +481,26 @@ fn render_escapes_dynamic_text_everywhere() {
         kind: "<script>alert(10)</script>".to_string(),
         allowed: true,
     }];
+    data.adblock_last_error = Some("erro <b>x</b>".to_string());
+    data.adblock_update_status = Some("status <script>alert(12)</script>".to_string());
+    data.adblock_allowlist = vec!["<b>site</b>\" onmouseover=alert(13)".to_string()];
+    data.adblock_stats.by_host = vec![AdblockHostRow {
+        host: "<script>alert(14)</script>".to_string(),
+        blocked: 3,
+    }];
+    data.adblock_stats.last_blocked = Some(AdblockBlockedView {
+        url: "https://x.test/\" onmouseover=alert(15)".to_string(),
+        rule: "<script>alert(16)</script>".to_string(),
+        at_ms: 1_700_000_000_000,
+    });
+    data.adblock_sources = vec![AdblockSourceRow {
+        id: "src\" onmouseover=alert(17)".to_string(),
+        name: "<script>alert(18)</script>".to_string(),
+        url: "https://list.test/<script>alert(19)</script>".to_string(),
+        enabled: true,
+        last_updated_ms: Some(1_700_000_000_000),
+        last_status: Some("<b>ok</b>".to_string()),
+    }];
 
     for page in ALL_PAGES {
         let html = render(page, &data);
@@ -491,6 +516,19 @@ fn render_escapes_dynamic_text_everywhere() {
             !html.contains("<img src=x"),
             "raw img injected on {page:?}"
         );
+        for raw in [
+            "alert(12)</script>",
+            "alert(14)</script>",
+            "alert(16)</script>",
+            "alert(18)</script>",
+            "alert(19)</script>",
+            "<b>x</b>",
+            "<b>ok</b>",
+            "<b>site</b>\"",
+            "<script>alert(1",
+        ] {
+            assert!(!html.contains(raw), "raw {raw:?} on {page:?}");
+        }
         assert!(
             !html.contains("onerror=alert(2)>"),
             "raw attr breakout on {page:?}"
@@ -836,6 +874,7 @@ fn start_page_empty_recent_and_search_form() {
     for (href, title) in [
         ("oni://history", "Histórico"),
         ("oni://downloads", "Downloads"),
+        ("oni://adblock", "Adblock"),
         ("oni://tor", "Motor Tor"),
         ("oni://leak", "Diagnóstico de vazamento"),
         ("oni://version", "Versão"),
@@ -1102,6 +1141,141 @@ fn permissions_page_empty_and_listed_rules() {
     for (key, _) in crate::pages::PERMISSION_KINDS {
         assert!(html.contains(&format!("<option value=\"{key}\">")), "missing kind {key}");
     }
+}
+
+#[test]
+fn adblock_page_empty_and_disabled_states() {
+    let data = Data::default();
+    assert!(data.adblock_enabled);
+    assert_eq!(data.adblock_stats, AdblockStatsView::default());
+    let html = render(Page::Adblock, &data);
+    assert!(html.contains("<h1>Adblock</h1>"));
+    assert!(html.contains(">Ativo</span>"));
+    assert!(html.contains("id=\"adblock-toggle\" checked>"));
+    assert!(html.contains("id=\"adblock-allow-form\""));
+    assert!(html.contains("id=\"adblock-allow-host\""));
+    assert!(html.contains("data-oni-action=\"adblockUpdate\">Atualizar listas via Tor</button>"));
+    assert!(html.contains("data-oni-action=\"adblockReset\">Zerar contador</button>"));
+    assert!(html.contains("Nenhuma requisição bloqueada ainda."));
+    assert!(html.contains("Nenhum bloqueio registrado."));
+    assert!(html.contains("Nenhum site na allowlist."));
+    assert!(html.contains("Store de listas indisponível."));
+    assert!(html.contains("<span class=\"stat-value\">0</span><span class=\"stat-label\">Bloqueados</span>"));
+    assert!(html.contains("action: \"adblockAllow\""));
+    assert!(html.contains("action: \"adblockRemove\""));
+    assert!(html.contains("action: \"adblockToggle\""));
+    assert!(html.contains("action: \"adblockSourceToggle\""));
+    assert!(html.contains("action:\"adblockReset\""));
+    assert!(html.contains("action:\"adblockUpdate\""));
+    assert!(html.contains("data-adblock-remove data-host=") == false);
+    assert!(!html.contains("data-adblock-source data-id="));
+    assert!(!html.contains("<span class=\"badge badge-err\">"));
+
+    let mut off = Data::default();
+    off.adblock_enabled = false;
+    let html = render(Page::Adblock, &off);
+    assert!(html.contains(">Desligado</span>"));
+    assert!(html.contains("id=\"adblock-toggle\">"));
+    assert!(!html.contains("id=\"adblock-toggle\" checked>"));
+}
+
+#[test]
+fn adblock_page_populated_state() {
+    let mut data = Data::default();
+    data.adblock_stats = AdblockStatsView {
+        blocked_total: 42,
+        allowed_exceptions: 3,
+        rules_total: 1234,
+        cosmetic_skipped: 56,
+        invalid_skipped: 7,
+        by_host: vec![
+            AdblockHostRow {
+                host: "doubleclick.net".to_string(),
+                blocked: 30,
+            },
+            AdblockHostRow {
+                host: "google-analytics.com".to_string(),
+                blocked: 12,
+            },
+        ],
+        last_blocked: Some(AdblockBlockedView {
+            url: "https://doubleclick.net/ad.js".to_string(),
+            rule: "||doubleclick.net^".to_string(),
+            at_ms: 1_700_000_000_000,
+        }),
+    };
+    data.adblock_allowlist = vec!["example.com".to_string()];
+    data.adblock_sources = vec![
+        AdblockSourceRow {
+            id: "ublock-filters".to_string(),
+            name: "uBlock Origin filters".to_string(),
+            url: "https://example.test/filters.txt".to_string(),
+            enabled: true,
+            last_updated_ms: Some(1_700_000_000_000),
+            last_status: Some("ok".to_string()),
+        },
+        AdblockSourceRow {
+            id: "easylist".to_string(),
+            name: "EasyList".to_string(),
+            url: "https://example.test/easylist.txt".to_string(),
+            enabled: false,
+            last_updated_ms: None,
+            last_status: Some("erro: tempo esgotado".to_string()),
+        },
+    ];
+    data.adblock_update_status = Some("1 lista(s) atualizada(s) via Tor".to_string());
+    data.adblock_update_ok = Some(true);
+    data.adblock_last_error = Some("falha ao carregar lista(s): easylist: corrompida".to_string());
+
+    let html = render(Page::Adblock, &data);
+    assert!(html.contains("<span class=\"stat-value\">42</span><span class=\"stat-label\">Bloqueados</span>"));
+    assert!(html.contains("<span class=\"stat-value\">3</span><span class=\"stat-label\">Exceções</span>"));
+    assert!(html.contains("<span class=\"stat-value\">1234</span><span class=\"stat-label\">Regras carregadas</span>"));
+    assert!(html.contains("<span class=\"stat-value\">56</span><span class=\"stat-label\">Cosméticos ignorados</span>"));
+    assert!(html.contains("<span class=\"stat-value\">7</span><span class=\"stat-label\">Inválidos ignorados</span>"));
+    assert!(html.contains("<code>https://doubleclick.net/ad.js</code>"));
+    assert!(html.contains("<code>||doubleclick.net^</code>"));
+    assert!(html.contains("data-ms=\"1700000000000\""));
+    assert!(html.contains("<tr><td><code>doubleclick.net</code></td><td class=\"count-cell\">30</td></tr>"));
+    assert!(html.contains("<tr><td><code>google-analytics.com</code></td><td class=\"count-cell\">12</td></tr>"));
+    assert!(html.contains("data-adblock-remove data-host=\"example.com\""));
+    assert!(html.contains("id=\"src-ublock-filters\" data-adblock-source data-id=\"ublock-filters\" checked>"));
+    assert!(html.contains("id=\"src-easylist\" data-adblock-source data-id=\"easylist\">"));
+    assert!(html.contains("uBlock Origin filters"));
+    assert!(html.contains("EasyList"));
+    assert!(html.contains("status: <code>ok</code>"));
+    assert!(html.contains("status: <code>erro: tempo esgotado</code>"));
+    assert!(html.contains("Atualizada: <time data-ms=\"1700000000000\">—</time>"));
+    assert!(html.contains("Atualizada: nunca"));
+    assert!(html.contains("1 lista(s) atualizada(s) via Tor"));
+    assert!(html.contains("falha ao carregar lista(s): easylist: corrompida"));
+    assert!(!html.contains("Nenhuma requisição bloqueada ainda."));
+    assert!(!html.contains("Nenhum bloqueio registrado."));
+    assert!(!html.contains("Nenhum site na allowlist."));
+
+    data.adblock_update_ok = Some(false);
+    data.adblock_update_status = Some("0 atualizada(s), 1 com falha".to_string());
+    let html = render(Page::Adblock, &data);
+    assert!(html.contains("<span class=\"badge badge-err\">Atualização</span> 0 atualizada(s), 1 com falha"));
+}
+
+#[test]
+fn adblock_canonical_urls_and_workaround() {
+    assert_eq!(parse_oni_url("oni://adblock?x=1"), Some(Page::Adblock));
+    assert_eq!(parse_internal_input("about:adblock").as_deref(), Some("oni://adblock"));
+    assert_eq!(
+        canonicalize("http://oni.adblock/anything").as_deref(),
+        Some("oni://adblock")
+    );
+    assert_eq!(
+        to_workaround_url("oni://adblock").as_deref(),
+        Some("http://oni.adblock")
+    );
+    assert!(Page::NAV.contains(&Page::Adblock));
+    let nav: Vec<Page> = Page::NAV.to_vec();
+    assert_eq!(nav.len(), 9);
+    assert_eq!(nav[0], Page::Start);
+    assert_eq!(nav[8], Page::Licenses);
 }
 
 #[test]

@@ -65,7 +65,47 @@ fn defaults_are_the_documented_values() {
     assert!(settings.privacy.disable_quic);
     assert!(settings.privacy.disable_webrtc);
     assert!(settings.privacy.deny_device_permissions);
+    assert!(settings.adblock.enabled);
+    assert!(settings.adblock.allowlist.is_empty());
     settings.validate().unwrap();
+}
+
+#[test]
+fn adblock_settings_roundtrip_and_legacy_defaults() {
+    let root = TempRoot::new("adblock-roundtrip");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    store
+        .update(|s| {
+            s.adblock.enabled = false;
+            s.adblock.allowlist = vec!["example.com".to_string(), "ads.test".to_string()];
+        })
+        .unwrap();
+    let raw = read_json(&path);
+    assert_eq!(raw["adblock"]["enabled"], serde_json::json!(false));
+    assert_eq!(
+        raw["adblock"]["allowlist"],
+        serde_json::json!(["example.com", "ads.test"])
+    );
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert!(!reopened.settings().adblock.enabled);
+    assert_eq!(
+        reopened.settings().adblock.allowlist,
+        vec!["example.com".to_string(), "ads.test".to_string()]
+    );
+
+    // Arquivo anterior à seção `adblock`: defaults preenchem sem virar backup.
+    let legacy_path = root.path().join("legacy.json");
+    fs::write(
+        &legacy_path,
+        br#"{"schema_version": 1, "tor": {}, "privacy": {}}"#,
+    )
+    .unwrap();
+    let legacy = ConfigStore::open(legacy_path.clone()).unwrap();
+    assert!(legacy.settings().adblock.enabled);
+    assert!(legacy.settings().adblock.allowlist.is_empty());
+    assert!(!sibling(&legacy_path, ".bak").exists());
 }
 
 #[test]

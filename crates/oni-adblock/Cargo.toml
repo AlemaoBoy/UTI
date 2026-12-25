@@ -1,0 +1,12 @@
+[package]
+name = "oni-adblock"
+version = "0.1.0"
+edition = "2021"
+description = "Network-layer adblock engine for oni v2.5: ABP/EasyList/uBO subset, hosts lists, allowlist, stats, list persistence."
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"

@@ -6,12 +6,15 @@
 //! conclusão atrasados de um bootstrap cancelado sejam descartados.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use oni_adblock::{ListSource, LoadSummary, Stats};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::adblock::{now_ms, AdblockState, ListUpdateOutcome, ListsUpdateReport};
+use crate::fetch::{fetch_url, MAX_LIST_FETCH_BYTES};
 use crate::proxy::{accept_loop, ProxyContext, Shared};
 use crate::tor::{ArtiEngine, TorEngine, TorState};
 
@@ -23,12 +26,18 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_DIRECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Tempo máximo para abrir um stream pelo motor Tor (inclui circuitos/hs).
 pub const DEFAULT_TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tempo máximo para baixar uma lista de filtros via Tor.
+pub const DEFAULT_LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Eventos emitidos pelo daemon para a UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetdEvent {
     /// Mudança de estado do motor Tor (inclui progresso do bootstrap).
     TorState(TorState),
+    /// Atualização das listas de adblock iniciada (via Tor).
+    AdblockUpdateStarted,
+    /// Atualização das listas de adblock concluída (sucesso ou falha).
+    AdblockUpdateFinished(ListsUpdateReport),
 }
 
 /// Callback de eventos (chamado na thread do runtime do `oni-netd`; deve ser rápido).
@@ -61,6 +70,12 @@ pub struct NetdBuilder {
     pub max_connections: usize,
     /// Sobrescreve o engine (testes e backends alternativos).
     pub engine_factory: Option<EngineFactory>,
+    /// Adblock de rede habilitado no boot.
+    pub adblock_enabled: bool,
+    /// Allowlist inicial do adblock (hosts; subdomínios cobertos).
+    pub adblock_allowlist: Vec<String>,
+    /// Tempo máximo para baixar uma lista via Tor.
+    pub list_fetch_timeout: Duration,
 }
 
 impl NetdBuilder {
@@ -74,6 +89,9 @@ impl NetdBuilder {
             tor_connect_timeout: DEFAULT_TOR_CONNECT_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             engine_factory: None,
+            adblock_enabled: true,
+            adblock_allowlist: Vec::new(),
+            list_fetch_timeout: DEFAULT_LIST_FETCH_TIMEOUT,
         }
     }
 
@@ -114,6 +132,21 @@ impl NetdBuilder {
         self.max_connections = max;
         self
     }
+
+    pub fn adblock_enabled(mut self, enabled: bool) -> Self {
+        self.adblock_enabled = enabled;
+        self
+    }
+
+    pub fn adblock_allowlist(mut self, allowlist: Vec<String>) -> Self {
+        self.adblock_allowlist = allowlist;
+        self
+    }
+
+    pub fn list_fetch_timeout(mut self, timeout: Duration) -> Self {
+        self.list_fetch_timeout = timeout;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +154,7 @@ enum Command {
     StartTor,
     StopTor,
     SetRouteClearnetViaTor(bool),
+    UpdateLists,
     Shutdown,
 }
 
@@ -134,6 +168,7 @@ enum Msg {
         generation: u64,
         result: Result<(), String>,
     },
+    ListsUpdateDone(ListsUpdateReport),
 }
 
 /// Controle externo do daemon (clonável; envie comandos de qualquer thread).
@@ -141,6 +176,7 @@ enum Msg {
 pub struct NetdHandle {
     tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Shared>>,
+    adblock: Arc<Mutex<AdblockState>>,
     socks_port: u16,
 }
 
@@ -183,6 +219,75 @@ impl NetdHandle {
             .tx
             .send(Msg::Command(Command::SetRouteClearnetViaTor(enabled)));
     }
+
+    // ---- adblock ----
+
+    pub fn adblock_enabled(&self) -> bool {
+        lock_adblock(&self.adblock).engine.enabled()
+    }
+
+    pub fn set_adblock_enabled(&self, enabled: bool) {
+        lock_adblock(&self.adblock).set_enabled(enabled);
+    }
+
+    pub fn adblock_allowlist(&self) -> Vec<String> {
+        lock_adblock(&self.adblock)
+            .allowlist
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Adiciona um site à allowlist do adblock. Retorna `true` se entrou.
+    pub fn adblock_allow_site(&self, host: &str) -> bool {
+        lock_adblock(&self.adblock).allow_site(host).is_some()
+    }
+
+    /// Remove um site da allowlist do adblock. Retorna `true` se saiu.
+    pub fn adblock_remove_site(&self, host: &str) -> bool {
+        lock_adblock(&self.adblock).remove_site(host)
+    }
+
+    pub fn adblock_stats(&self) -> Stats {
+        lock_adblock(&self.adblock).engine.stats()
+    }
+
+    pub fn adblock_reset_stats(&self) {
+        lock_adblock(&self.adblock).reset_stats();
+    }
+
+    pub fn adblock_sources(&self) -> Vec<ListSource> {
+        lock_adblock(&self.adblock).sources()
+    }
+
+    pub fn set_adblock_source_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        lock_adblock(&self.adblock).set_source_enabled(id, enabled)
+    }
+
+    pub fn adblock_reload_lists(&self) -> Result<LoadSummary, String> {
+        lock_adblock(&self.adblock).reload()
+    }
+
+    /// Pede atualização das listas habilitadas via Tor (single-flight).
+    pub fn update_adblock_lists(&self) {
+        let _ = self.tx.send(Msg::Command(Command::UpdateLists));
+    }
+
+    pub fn adblock_updating(&self) -> bool {
+        lock_adblock(&self.adblock).updating
+    }
+
+    pub fn adblock_last_update(&self) -> Option<ListsUpdateReport> {
+        lock_adblock(&self.adblock).last_update.clone()
+    }
+
+    pub fn adblock_last_error(&self) -> Option<String> {
+        lock_adblock(&self.adblock).last_error.clone()
+    }
+}
+
+fn lock_adblock(adblock: &Mutex<AdblockState>) -> std::sync::MutexGuard<'_, AdblockState> {
+    adblock.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// Daemon de rede: proxy SOCKS5 local + supervisor do motor Tor.
@@ -211,16 +316,23 @@ impl Netd {
         let socks_port = listener.local_addr().map_err(NetdError::Bind)?.port();
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let adblock = Arc::new(Mutex::new(AdblockState::load(
+            &builder.data_dir,
+            builder.adblock_enabled,
+            &builder.adblock_allowlist,
+        )));
         let shared = Arc::new(RwLock::new(Shared::new(builder.route_clearnet_via_tor)));
         let proxy_ctx = ProxyContext {
             shared: shared.clone(),
             handshake_timeout: builder.handshake_timeout,
             direct_timeout: builder.direct_timeout,
             tor_timeout: builder.tor_connect_timeout,
+            adblock: adblock.clone(),
         };
         let handle = NetdHandle {
             tx: tx.clone(),
             shared: shared.clone(),
+            adblock: adblock.clone(),
             socks_port,
         };
 
@@ -237,9 +349,11 @@ impl Netd {
             rx,
             tx,
             shared,
+            adblock,
             builder.data_dir,
             factory,
             builder.on_event,
+            builder.list_fetch_timeout,
         ));
 
         Ok(Self {
@@ -290,16 +404,25 @@ fn lock_shared(shared: &RwLock<Shared>) -> std::sync::RwLockWriteGuard<'_, Share
     shared.write().unwrap_or_else(|poison| poison.into_inner())
 }
 
+fn emit(on_event: &Option<EventCallback>, event: NetdEvent) {
+    if let Some(callback) = on_event {
+        callback(event);
+    }
+}
+
 async fn supervise(
     mut rx: mpsc::UnboundedReceiver<Msg>,
     tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Shared>>,
+    adblock: Arc<Mutex<AdblockState>>,
     data_dir: PathBuf,
     factory: EngineFactory,
     on_event: Option<EventCallback>,
+    list_fetch_timeout: Duration,
 ) {
     let mut engine: Option<Arc<dyn TorEngine>> = None;
     let mut bootstrap: Option<JoinHandle<()>> = None;
+    let mut update_task: Option<JoinHandle<()>> = None;
     let mut generation: u64 = 0;
 
     while let Some(msg) = rx.recv().await {
@@ -343,6 +466,10 @@ async fn supervise(
                 if let Some(handle) = bootstrap.take() {
                     handle.abort();
                 }
+                if let Some(handle) = update_task.take() {
+                    handle.abort();
+                    lock_adblock(&adblock).updating = false;
+                }
                 if let Some(eng) = engine.take() {
                     lock_shared(&shared).engine = None;
                     eng.shutdown();
@@ -352,8 +479,153 @@ async fn supervise(
             Msg::Command(Command::SetRouteClearnetViaTor(enabled)) => {
                 lock_shared(&shared).route_clearnet_via_tor = enabled;
             }
+            Msg::Command(Command::UpdateLists) => {
+                let fail = |message: String| {
+                    let report = ListsUpdateReport {
+                        ok: false,
+                        message,
+                        outcomes: Vec::new(),
+                    };
+                    lock_adblock(&adblock).last_update = Some(report.clone());
+                    emit(&on_event, NetdEvent::AdblockUpdateFinished(report));
+                };
+                let state = shared
+                    .read()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .tor_state
+                    .clone();
+                if engine.is_none() || state != TorState::Ready {
+                    fail("motor Tor não está pronto".to_string());
+                    continue;
+                }
+                {
+                    let mut guard = lock_adblock(&adblock);
+                    if guard.updating {
+                        continue;
+                    }
+                    if guard.store.is_none() {
+                        drop(guard);
+                        fail("store de listas indisponível".to_string());
+                        continue;
+                    }
+                    guard.updating = true;
+                }
+                emit(&on_event, NetdEvent::AdblockUpdateStarted);
+
+                let eng = engine.clone().expect("engine verificado acima");
+                let adblock_task = adblock.clone();
+                let tx_done = tx.clone();
+                let handle = tokio::spawn(async move {
+                    let sources = {
+                        let guard = lock_adblock(&adblock_task);
+                        match &guard.store {
+                            Some(store) => store
+                                .sources()
+                                .iter()
+                                .filter(|s| s.enabled)
+                                .map(|s| (s.id.clone(), s.url.clone()))
+                                .collect::<Vec<_>>(),
+                            None => Vec::new(),
+                        }
+                    };
+
+                    let mut outcomes: Vec<ListUpdateOutcome> = Vec::new();
+                    for (id, url) in &sources {
+                        let result =
+                            fetch_url(eng.as_ref(), url, list_fetch_timeout, MAX_LIST_FETCH_BYTES)
+                                .await;
+                        let mut guard = lock_adblock(&adblock_task);
+                        match result {
+                            Ok(raw) => {
+                                let saved = match &mut guard.store {
+                                    Some(store) => store.save_list(id, &raw, now_ms()),
+                                    None => Err(oni_adblock::StoreError::InvalidPath),
+                                };
+                                match saved {
+                                    Ok(()) => outcomes.push(ListUpdateOutcome {
+                                        id: id.clone(),
+                                        ok: true,
+                                        detail: format!("{} regras recebidas", raw.len()),
+                                        rules_loaded: 0,
+                                    }),
+                                    Err(err) => {
+                                        let detail = format!("erro ao salvar: {err}");
+                                        if let Some(store) = &mut guard.store {
+                                            let _ = store.set_status(id, detail.clone());
+                                        }
+                                        outcomes.push(ListUpdateOutcome {
+                                            id: id.clone(),
+                                            ok: false,
+                                            detail,
+                                            rules_loaded: 0,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let detail = err.chars().take(200).collect::<String>();
+                                if let Some(store) = &mut guard.store {
+                                    let _ = store.set_status(id, format!("erro: {detail}"));
+                                }
+                                outcomes.push(ListUpdateOutcome {
+                                    id: id.clone(),
+                                    ok: false,
+                                    detail,
+                                    rules_loaded: 0,
+                                });
+                            }
+                        }
+                    }
+
+                    // Recarrega as listas do disco uma única vez ao final.
+                    let load = {
+                        let mut guard = lock_adblock(&adblock_task);
+                        guard.reload().ok()
+                    };
+                    if let Some(summary) = &load {
+                        for outcome in &mut outcomes {
+                            if let Some((_, stats)) = summary
+                                .lists
+                                .iter()
+                                .find(|(sid, _)| sid == &outcome.id)
+                            {
+                                outcome.rules_loaded = stats.rules_loaded;
+                            }
+                        }
+                    }
+
+                    let report = if sources.is_empty() {
+                        ListsUpdateReport {
+                            ok: true,
+                            message: "nenhuma lista habilitada".to_string(),
+                            outcomes,
+                        }
+                    } else {
+                        let failed = outcomes.iter().filter(|o| !o.ok).count();
+                        let ok_count = outcomes.len() - failed;
+                        let ok = failed == 0;
+                        let message = if ok {
+                            format!("{ok_count} lista(s) atualizada(s) via Tor")
+                        } else {
+                            format!(
+                                "{ok_count} atualizada(s), {failed} com falha"
+                            )
+                        };
+                        ListsUpdateReport {
+                            ok,
+                            message,
+                            outcomes,
+                        }
+                    };
+                    let _ = tx_done.send(Msg::ListsUpdateDone(report));
+                });
+                update_task = Some(handle);
+            }
             Msg::Command(Command::Shutdown) => {
                 if let Some(handle) = bootstrap.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = update_task.take() {
                     handle.abort();
                 }
                 if let Some(eng) = engine.take() {
@@ -406,6 +678,18 @@ async fn supervise(
                         publish(&shared, &on_event, TorState::Error(message));
                     }
                 }
+            }
+            Msg::ListsUpdateDone(report) => {
+                update_task = None;
+                {
+                    let mut guard = lock_adblock(&adblock);
+                    guard.updating = false;
+                    guard.last_update = Some(report.clone());
+                    if report.ok {
+                        guard.last_error = None;
+                    }
+                }
+                emit(&on_event, NetdEvent::AdblockUpdateFinished(report));
             }
         }
     }

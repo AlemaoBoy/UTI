@@ -4,6 +4,43 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.5] — 2026-12-25 — Adblock de rede
+
+### Adicionado
+- **Engine própria de adblock** (`crates/oni-adblock`): parser de regras
+  EasyList/uBO (domínio, caminho, terceiro, exceções `@@`, cosméticos
+  contabilizados e ignorados, inválidos contabilizados), allowlist por host
+  (cobre subdomínios), estatísticas `blocked_total`, `allowed_exceptions`,
+  `by_host` (cap) e `last_blocked`, contador zerável, lista embutida
+  conservadora (`assets/seed.txt`) e `ListStore` em `<data_dir>/adblock/` com
+  escrita atômica de `meta.json` e listas cruas (`<id>.txt`), recuperação de
+  `meta.json` corrompido para `.bak` + seed, e limite de 8 MiB por lista.
+- **Bloqueio no proxy local** (`oni-netd`): decisão do adblock logo após o
+  handshake SOCKS5, antes do roteamento — host bloqueado recebe
+  `REP_NOT_ALLOWED (0x02)` sem abrir conexão; em HTTP texto claro (porta 80)
+  inspeção da requisição (linha + `Host`) aplica também regras de caminho e
+  responde `403 Forbidden` sem encaminhar; TLS e outros protocolos passam.
+- **Atualização de listas via Tor**: `fetch_url` sobre o engine Tor (HTTP/HTTPS,
+  redirects até 5, `Content-Length`/chunked/EOF, teto de 8 MiB, timeout de 120 s),
+  comando `UpdateLists` no supervisor, single-flight, eventos
+  `AdblockUpdateStarted`/`AdblockUpdateFinished` e relatório agregado
+  (`ListsUpdateReport`); falhas por fonte gravam status `erro: …` e não
+  derrubam a atualização das demais.
+- **Configuração** (`oni-config`): `AdblockSettings { enabled, allowlist }` em
+  `settings.json` (schema 1, compatível com arquivos antigos sem o campo).
+- **Página `oni://adblock`** (`oni-about`): status Ativo/Desligado, formulário de
+  allowlist, tabela de bloqueios por host, último bloqueio, contadores,
+  fontes de lista com toggle e data/status, botões "Atualizar listas via Tor" e
+  "Zerar contador"; atalho na página inicial e menção em Licenças.
+- **Ações internas**: `adblockToggle`, `adblockAllow`, `adblockRemove`,
+  `adblockSourceToggle`, `adblockUpdate`, `adblockReset` (só da aba ativa
+  interna, com validação estrita de host e id de fonte).
+- **`--smoke` estendido**: abre `oni://adblock`, faz CONNECT SOCKS5 real para
+  `doubleclick.net` e confere bloqueio + contador, allowlist (persistida em
+  config e refletida no DOM), toggle off/on, toggle de fonte, reset do contador
+  e remoção da allowlist.
+- `oni-adblock` dependência do `v2`; versão do app `2.5.0`.
+
 ## [v2.4] — 2026-12-25 — Essenciais de navegador
 
 ### Adicionado

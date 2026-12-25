@@ -402,6 +402,24 @@ p:last-child { margin-bottom: 0; }
 }
 .perm-form input { flex: 1 1 200px; min-width: 0; }
 .perm-form select { flex: 0 1 auto; }
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 14px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.stat-value { color: var(--text); font-size: 22px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.stat-label { color: var(--text-faint); font-size: 12.5px; }
+.count-cell { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .errorpage .lead { max-width: 640px; margin-left: auto; margin-right: auto; }
 .errorpage code { overflow-wrap: anywhere; }
 @media (max-width: 640px) {
@@ -457,6 +475,8 @@ const SCRIPT: &str = r#"
         var action = btn.getAttribute("data-oni-action");
         if (action === "torStart") send({type:"internal",action:"torStart"});
         else if (action === "torStop") send({type:"internal",action:"torStop"});
+        else if (action === "adblockReset") send({type:"internal",action:"adblockReset"});
+        else if (action === "adblockUpdate") send({type:"internal",action:"adblockUpdate"});
       });
     })(actions[i]);
   }
@@ -544,6 +564,45 @@ const SCRIPT: &str = r#"
     var kind = btn.getAttribute("data-kind") || "";
     if (host && kind) send({type: "internal", action: "permissionClear", host: host, kind: kind});
   });
+
+  var adblockToggle = document.getElementById("adblock-toggle");
+  if (adblockToggle) {
+    adblockToggle.addEventListener("change", function () {
+      send({type: "internal", action: "adblockToggle", enabled: !!adblockToggle.checked});
+    });
+  }
+
+  var adblockForm = document.getElementById("adblock-allow-form");
+  if (adblockForm) {
+    adblockForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var hostEl = document.getElementById("adblock-allow-host");
+      var host = hostEl ? hostEl.value.trim() : "";
+      if (!host) {
+        if (hostEl) hostEl.focus();
+        return;
+      }
+      send({type: "internal", action: "adblockAllow", host: host});
+    });
+  }
+
+  document.addEventListener("click", function (e) {
+    var target = e.target;
+    var btn = target && target.closest ? target.closest("[data-adblock-remove]") : null;
+    if (!btn) return;
+    var host = btn.getAttribute("data-host") || "";
+    if (host) send({type: "internal", action: "adblockRemove", host: host});
+  });
+
+  var sourceBoxes = document.querySelectorAll("[data-adblock-source]");
+  for (var s = 0; s < sourceBoxes.length; s++) {
+    (function (box) {
+      box.addEventListener("change", function () {
+        var id = box.getAttribute("data-id") || "";
+        if (id) send({type: "internal", action: "adblockSourceToggle", id: id, enabled: !!box.checked});
+      });
+    })(sourceBoxes[s]);
+  }
 
   var times = document.querySelectorAll("time[data-ms]");
   for (var j = 0; j < times.length; j++) {
@@ -714,6 +773,7 @@ fn nav_label(page: Page) -> &'static str {
         Page::History => "Histórico",
         Page::Downloads => "Downloads",
         Page::Permissions => "Permissões",
+        Page::Adblock => "Adblock",
         Page::Error => "Erro",
         Page::Version => "Versão",
         Page::Licenses => "Licenças",
@@ -731,6 +791,7 @@ fn page_title(page: Page) -> &'static str {
         Page::History => "Histórico",
         Page::Downloads => "Downloads",
         Page::Permissions => "Permissões",
+        Page::Adblock => "Adblock",
         Page::Error => "Erro de navegação",
         Page::NotFound => "Página não encontrada",
     }
@@ -746,6 +807,7 @@ fn render_page(page: Page, error: &ErrorInfo, data: &Data) -> String {
         Page::History => render_history(data),
         Page::Downloads => render_downloads(data),
         Page::Permissions => render_permissions(data),
+        Page::Adblock => render_adblock(data),
         Page::Error => render_error(error),
         Page::NotFound => render_not_found(),
     };
@@ -823,7 +885,7 @@ fn render_start(data: &Data) -> String {
 
     out.push_str("<h2 class=\"section-title\">Atalhos</h2>\n");
     out.push_str("<div class=\"grid\">\n");
-    const SHORTCUTS: [(Page, &str, &str); 6] = [
+    const SHORTCUTS: [(Page, &str, &str); 7] = [
         (
             Page::History,
             "Histórico",
@@ -833,6 +895,11 @@ fn render_start(data: &Data) -> String {
             Page::Downloads,
             "Downloads",
             "Arquivos baixados nesta sessão.",
+        ),
+        (
+            Page::Adblock,
+            "Adblock",
+            "Bloqueio de anúncios e rastreadores no proxy.",
         ),
         (
             Page::Tor,
@@ -918,7 +985,7 @@ fn render_version(data: &Data) -> String {
     out.push_str(&format!(
         "<tr><th scope=\"row\">Proxy local</th><td>{proxy}</td></tr>\n"
     ));
-    out.push_str("<tr><th scope=\"row\">Componentes internos</th><td>oni-policy, oni-store, oni-config, oni-about, oni-netd</td></tr>\n");
+    out.push_str("<tr><th scope=\"row\">Componentes internos</th><td>oni-policy, oni-store, oni-config, oni-about, oni-netd, oni-adblock</td></tr>\n");
     out.push_str(&format!(
         "<tr><th scope=\"row\">Licenciamento</th><td>código fechado; componentes de terceiros em {}</td></tr>\n",
         internal_link(Page::Licenses, "Licenças", "")
@@ -1252,6 +1319,168 @@ fn render_permissions(data: &Data) -> String {
         out.push_str("</div>\n</li>\n");
     }
     out.push_str("</ul>\n</div>\n");
+    out
+}
+
+fn render_adblock(data: &Data) -> String {
+    let mut out = String::new();
+    out.push_str("<h1>Adblock</h1>\n");
+    out.push_str("<p class=\"lead\">Bloqueio de anúncios e rastreadores na camada de rede, dentro do proxy local. Em HTTPS o bloqueio é pelo host da conexão; em HTTP em texto claro também vale por caminho.</p>\n");
+
+    // Estado + controles
+    out.push_str("<div class=\"card\">\n");
+    out.push_str("<div class=\"spread\">\n<div>\n");
+    if data.adblock_enabled {
+        out.push_str("<span class=\"badge badge-ok\">Ativo</span>\n");
+    } else {
+        out.push_str("<span class=\"badge\">Desligado</span>\n");
+    }
+    if let Some(err) = &data.adblock_last_error {
+        out.push_str(&format!(
+            "<div class=\"error-box\" role=\"alert\">{}</div>\n",
+            escape(err)
+        ));
+    }
+    if let Some(status) = &data.adblock_update_status {
+        let (cls, label) = match data.adblock_update_ok {
+            Some(true) => ("badge badge-ok", "Atualização"),
+            Some(false) => ("badge badge-err", "Atualização"),
+            None => ("badge", "Atualização"),
+        };
+        out.push_str(&format!(
+            "<p class=\"small\" style=\"margin-top:10px\"><span class=\"{}\">{}</span> {}</p>\n",
+            cls,
+            escape(label),
+            escape(status)
+        ));
+    }
+    out.push_str("</div>\n<div class=\"row\">\n");
+    out.push_str("<button type=\"button\" class=\"btn\" data-oni-action=\"adblockUpdate\">Atualizar listas via Tor</button>\n");
+    out.push_str("<button type=\"button\" class=\"btn btn-ghost\" data-oni-action=\"adblockReset\">Zerar contador</button>\n");
+    out.push_str("</div>\n</div>\n");
+    let checked = if data.adblock_enabled { " checked" } else { "" };
+    out.push_str(&format!(
+        "<label class=\"check\" for=\"adblock-toggle\" style=\"margin-top:14px\"><input type=\"checkbox\" id=\"adblock-toggle\"{checked}><span>Ativar bloqueio de anúncios e rastreadores</span></label>\n"
+    ));
+    out.push_str("<p class=\"small muted\" style=\"margin-top:8px\">As listas baixam pelo motor Tor (sob demanda) e ficam em cache local. Sem Tor, as listas já salvas e a lista embutida continuam valendo.</p>\n");
+    out.push_str("</div>\n");
+
+    // Contadores
+    let stats = &data.adblock_stats;
+    out.push_str("<div class=\"stat-grid\">\n");
+    let counters: [(&str, String); 5] = [
+        ("Bloqueados", stats.blocked_total.to_string()),
+        ("Exceções", stats.allowed_exceptions.to_string()),
+        ("Regras carregadas", stats.rules_total.to_string()),
+        ("Cosméticos ignorados", stats.cosmetic_skipped.to_string()),
+        ("Inválidos ignorados", stats.invalid_skipped.to_string()),
+    ];
+    for (label, value) in counters {
+        out.push_str(&format!(
+            "<div class=\"stat\"><span class=\"stat-value\">{}</span><span class=\"stat-label\">{}</span></div>\n",
+            escape(&value),
+            escape(label)
+        ));
+    }
+    out.push_str("</div>\n");
+
+    // Último bloqueio
+    out.push_str("<div class=\"card\">\n<h2>Último bloqueio</h2>\n");
+    match &stats.last_blocked {
+        Some(last) => {
+            out.push_str(&format!(
+                "<p class=\"plain\"><code>{}</code></p>\n",
+                escape(&last.url)
+            ));
+            out.push_str(&format!(
+                "<p class=\"small muted\">Regra: <code>{}</code> · <time data-ms=\"{}\">—</time></p>\n",
+                escape(&last.rule),
+                last.at_ms
+            ));
+        }
+        None => out.push_str("<p class=\"muted\">Nenhuma requisição bloqueada ainda.</p>\n"),
+    }
+    out.push_str("</div>\n");
+
+    // Por host
+    out.push_str("<h2 class=\"section-title\">Bloqueios por host</h2>\n");
+    if stats.by_host.is_empty() {
+        out.push_str("<div class=\"empty\">Nenhum bloqueio registrado.</div>\n");
+    } else {
+        out.push_str("<div class=\"card\" style=\"padding:8px 14px\">\n<table class=\"table\">\n<thead><tr><th scope=\"col\">Host</th><th scope=\"col\" class=\"count-cell\">Bloqueios</th></tr></thead>\n<tbody>\n");
+        for row in stats.by_host.iter().take(100) {
+            out.push_str(&format!(
+                "<tr><td><code>{}</code></td><td class=\"count-cell\">{}</td></tr>\n",
+                escape(&row.host),
+                row.blocked
+            ));
+        }
+        out.push_str("</tbody>\n</table>\n</div>\n");
+    }
+
+    // Allowlist
+    out.push_str("<h2 class=\"section-title\">Allowlist por site</h2>\n");
+    out.push_str("<div class=\"card\">\n");
+    out.push_str("<form id=\"adblock-allow-form\" class=\"perm-form\">\n");
+    out.push_str("<input id=\"adblock-allow-host\" type=\"text\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"exemplo.com\" aria-label=\"Site a liberar\" required>\n");
+    out.push_str("<button type=\"submit\" class=\"btn\">Liberar site</button>\n");
+    out.push_str("</form>\n");
+    out.push_str("<p class=\"small muted\" style=\"margin-top:10px\">Sites na allowlist, incluindo subdomínios, não são bloqueados.</p>\n");
+    out.push_str("</div>\n");
+    if data.adblock_allowlist.is_empty() {
+        out.push_str("<div class=\"empty\">Nenhum site na allowlist.</div>\n");
+    } else {
+        out.push_str("<div class=\"card\">\n<ul class=\"list\">\n");
+        for host in &data.adblock_allowlist {
+            out.push_str("<li>\n<div class=\"spread\">\n");
+            out.push_str(&format!(
+                "<span class=\"item-title\">{}</span>\n",
+                escape(host)
+            ));
+            out.push_str(&format!(
+                "<button type=\"button\" class=\"btn btn-ghost\" data-adblock-remove data-host=\"{}\">Remover</button>\n",
+                escape(host)
+            ));
+            out.push_str("</div>\n</li>\n");
+        }
+        out.push_str("</ul>\n</div>\n");
+    }
+
+    // Fontes de listas
+    out.push_str("<h2 class=\"section-title\">Listas de filtros</h2>\n");
+    if data.adblock_sources.is_empty() {
+        out.push_str("<div class=\"empty\">Store de listas indisponível.</div>\n");
+    } else {
+        out.push_str("<div class=\"card\">\n<ul class=\"list\">\n");
+        for src in &data.adblock_sources {
+            let checked = if src.enabled { " checked" } else { "" };
+            out.push_str("<li>\n");
+            out.push_str(&format!(
+                "<label class=\"check\" for=\"src-{}\"><input type=\"checkbox\" id=\"src-{}\" data-adblock-source data-id=\"{}\"{checked}><span class=\"item-title\">{}</span></label>\n",
+                escape(&src.id),
+                escape(&src.id),
+                escape(&src.id),
+                escape(&src.name)
+            ));
+            out.push_str(&format!(
+                "<span class=\"item-meta\"><code>{}</code></span>\n",
+                escape(&src.url)
+            ));
+            out.push_str("<span class=\"item-meta\">Atualizada: ");
+            match src.last_updated_ms {
+                Some(ms) => out.push_str(&format!("<time data-ms=\"{ms}\">—</time>")),
+                None => out.push_str("nunca"),
+            }
+            out.push_str(" · status: ");
+            match &src.last_status {
+                Some(status) => out.push_str(&format!("<code>{}</code>", escape(status))),
+                None => out.push_str("—"),
+            }
+            out.push_str("</span>\n");
+            out.push_str("</li>\n");
+        }
+        out.push_str("</ul>\n</div>\n");
+    }
     out
 }
 

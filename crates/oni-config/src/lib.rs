@@ -21,6 +21,8 @@ pub struct Settings {
     pub tor: TorSettings,
     /// Preferências de privacidade do navegador.
     pub privacy: PrivacySettings,
+    /// Preferências do adblock de rede.
+    pub adblock: AdblockSettings,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             schema_version: SCHEMA_VERSION,
             tor: TorSettings::default(),
             privacy: PrivacySettings::default(),
+            adblock: AdblockSettings::default(),
         }
     }
 }
@@ -74,6 +77,25 @@ impl Default for PrivacySettings {
             disable_quic: true,
             disable_webrtc: true,
             deny_device_permissions: true,
+        }
+    }
+}
+
+/// Preferências do adblock de rede.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AdblockSettings {
+    /// Liga/desliga o bloqueio no proxy (o contador e as listas são mantidos).
+    pub enabled: bool,
+    /// Sites liberados (hosts normalizados, minúsculos, sem ponto final).
+    pub allowlist: Vec<String>,
+}
+
+impl Default for AdblockSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowlist: Vec::new(),
         }
     }
 }

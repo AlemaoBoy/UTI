@@ -28,6 +28,7 @@ pub enum Page {
     History,
     Downloads,
     Permissions,
+    Adblock,
     Error,
     NotFound,
 }
@@ -35,13 +36,14 @@ pub enum Page {
 impl Page {
     /// All real pages (excludes [`Page::NotFound`] and [`Page::Error`]), in
     /// navigation bar order.
-    pub const NAV: [Page; 8] = [
+    pub const NAV: [Page; 9] = [
         Page::Start,
         Page::Tor,
         Page::Leak,
         Page::History,
         Page::Downloads,
         Page::Permissions,
+        Page::Adblock,
         Page::Version,
         Page::Licenses,
     ];
@@ -57,6 +59,7 @@ impl Page {
             Page::History => "history",
             Page::Downloads => "downloads",
             Page::Permissions => "permissoes",
+            Page::Adblock => "adblock",
             Page::Error => "error",
             Page::NotFound => "notfound",
         }
@@ -73,6 +76,7 @@ impl Page {
             "history" => Some(Page::History),
             "downloads" => Some(Page::Downloads),
             "permissoes" => Some(Page::Permissions),
+            "adblock" => Some(Page::Adblock),
             "error" => Some(Page::Error),
             _ => None,
         }
@@ -125,6 +129,58 @@ pub struct PermissionRow {
     pub allowed: bool,
 }
 
+/// One host row in the adblock "by host" table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockHostRow {
+    pub host: String,
+    pub blocked: u64,
+}
+
+/// The most recent blocked request, for `oni://adblock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockBlockedView {
+    pub url: String,
+    pub rule: String,
+    pub at_ms: u64,
+}
+
+/// Adblock counters snapshot (converted from `oni_adblock::Stats` by the app).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockStatsView {
+    pub blocked_total: u64,
+    pub allowed_exceptions: u64,
+    pub rules_total: usize,
+    pub cosmetic_skipped: u64,
+    pub invalid_skipped: u64,
+    pub by_host: Vec<AdblockHostRow>,
+    pub last_blocked: Option<AdblockBlockedView>,
+}
+
+impl Default for AdblockStatsView {
+    fn default() -> Self {
+        AdblockStatsView {
+            blocked_total: 0,
+            allowed_exceptions: 0,
+            rules_total: 0,
+            cosmetic_skipped: 0,
+            invalid_skipped: 0,
+            by_host: Vec::new(),
+            last_blocked: None,
+        }
+    }
+}
+
+/// One filter-list source row (converted from `oni_adblock::ListSource`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdblockSourceRow {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub last_updated_ms: Option<u64>,
+    pub last_status: Option<String>,
+}
+
 /// Data snapshot rendered into the internal pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
@@ -138,6 +194,15 @@ pub struct Data {
     pub history: Vec<HistoryRow>,
     pub downloads: Vec<DownloadRow>,
     pub permissions: Vec<PermissionRow>,
+    pub adblock_enabled: bool,
+    pub adblock_stats: AdblockStatsView,
+    pub adblock_allowlist: Vec<String>,
+    pub adblock_sources: Vec<AdblockSourceRow>,
+    /// Message of the last list update (`None` before any update).
+    pub adblock_update_status: Option<String>,
+    /// Whether the last list update succeeded (`None` before any update).
+    pub adblock_update_ok: Option<bool>,
+    pub adblock_last_error: Option<String>,
 }
 
 impl Default for Data {
@@ -153,6 +218,13 @@ impl Default for Data {
             history: Vec::new(),
             downloads: Vec::new(),
             permissions: Vec::new(),
+            adblock_enabled: true,
+            adblock_stats: AdblockStatsView::default(),
+            adblock_allowlist: Vec::new(),
+            adblock_sources: Vec::new(),
+            adblock_update_status: None,
+            adblock_update_ok: None,
+            adblock_last_error: None,
         }
     }
 }
@@ -287,6 +359,7 @@ pub fn page_url(page: Page) -> &'static str {
         Page::History => "oni://history",
         Page::Downloads => "oni://downloads",
         Page::Permissions => "oni://permissoes",
+        Page::Adblock => "oni://adblock",
         Page::Error => "oni://error",
         Page::NotFound => "oni://notfound",
     }
@@ -326,6 +399,7 @@ pub fn parse_internal_input(input: &str) -> Option<String> {
         "history" => Page::History,
         "downloads" => Page::Downloads,
         "permissoes" | "permissions" => Page::Permissions,
+        "adblock" => Page::Adblock,
         "start" | "newtab" | "home" | "blank" => Page::Start,
         _ => return None,
     };
