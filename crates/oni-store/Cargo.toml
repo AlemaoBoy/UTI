@@ -1,0 +1,10 @@
+[package]
+name = "oni-store"
+version = "0.1.0"
+edition = "2021"
+description = "Append-only JSONL history store for the oni browser"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

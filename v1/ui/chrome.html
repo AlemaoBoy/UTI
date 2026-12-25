@@ -1,0 +1,892 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>oni</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #171c24;
+    --bg-deep: #0f1319;
+    --bg-field: #0f141a;
+    --line: #28303d;
+    --line-strong: #3a4658;
+    --text: #e9eff6;
+    --text-dim: #a3b0c2;
+    --text-faint: #758396;
+    --accent: #2dd4bf;
+    --accent-2: #38bdf8;
+    --accent-soft: rgba(45, 212, 191, 0.16);
+    --hover: rgba(255, 255, 255, 0.065);
+    --press: rgba(255, 255, 255, 0.11);
+    --focus: #5eead4;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    height: 84px;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+    line-height: 1.2;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  button { font: inherit; color: inherit; }
+
+  .app {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 84px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  /* ---------- Tab strip (36px) ---------- */
+
+  .tabstrip {
+    display: flex;
+    align-items: flex-end;
+    gap: 4px;
+    flex: 0 0 36px;
+    height: 36px;
+    padding: 6px 8px 0 8px;
+    background: var(--bg-deep);
+    overflow: hidden;
+  }
+
+  .tabs {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 30px;
+    overflow: hidden;
+  }
+
+  .tab {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 220px;
+    min-width: 56px;
+    max-width: 220px;
+    height: 30px;
+    padding: 0 5px 0 8px;
+    border-radius: 8px 8px 0 0;
+    background: transparent;
+    color: var(--text-dim);
+    overflow: hidden;
+    outline: none;
+    cursor: default;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .tab:not(.is-active):hover {
+    background: var(--hover);
+    color: #cbd5e1;
+  }
+
+  .tab.is-active {
+    background: linear-gradient(180deg, #232b38 0%, #1b222d 100%);
+    color: var(--text);
+    box-shadow: inset 0 2px 0 0 var(--accent);
+  }
+
+  .tab:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--focus);
+    color: var(--text);
+  }
+
+  .tab.is-active:focus-visible {
+    box-shadow: inset 0 2px 0 0 var(--accent), inset 0 0 0 2px var(--focus);
+  }
+
+  .tab-icon {
+    flex: 0 0 16px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    color: var(--text-faint);
+  }
+
+  .tab-icon.is-globe svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+
+  .tab.is-active .tab-icon.is-globe { color: var(--accent); }
+
+  .tab-icon.is-letter {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    color: #fff;
+    text-transform: uppercase;
+  }
+
+  .tab-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    line-height: 16px;
+    letter-spacing: 0.1px;
+  }
+
+  .tab.is-active .tab-title {
+    font-weight: 600;
+    color: #f3f7fb;
+  }
+
+  .tab-close {
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: var(--text-faint);
+    cursor: default;
+    transition: background-color 100ms ease, color 100ms ease;
+  }
+
+  .tab-close svg {
+    width: 11px;
+    height: 11px;
+    display: block;
+  }
+
+  .tab:hover .tab-close { color: var(--text-dim); }
+  .tab-close:hover { background: rgba(255, 255, 255, 0.13); color: #fff; }
+  .tab-close:active { background: rgba(255, 255, 255, 0.2); }
+  .tab-close:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+    color: #fff;
+  }
+
+  .new-tab {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    margin-bottom: 1px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: default;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .new-tab svg { width: 16px; height: 16px; display: block; }
+  .new-tab:hover { background: var(--hover); color: #fff; }
+  .new-tab:active { background: var(--press); }
+  .new-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+  /* ---------- Toolbar (48px) ---------- */
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0 8px;
+    background: var(--bg);
+  }
+
+  .nav {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 0 0 auto;
+  }
+
+  .icon-btn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: #c6d1de;
+    cursor: default;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .icon-btn svg { width: 18px; height: 18px; display: block; }
+  .icon-btn:hover { background: var(--hover); color: #fff; }
+  .icon-btn:active { background: var(--press); }
+  .icon-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+  .icon-btn:disabled {
+    color: var(--text-faint);
+    opacity: 0.42;
+  }
+
+  .icon-btn:disabled:hover {
+    background: transparent;
+    color: var(--text-faint);
+  }
+
+  #reload .ic-stop { display: none; }
+  #reload .ic-reload { display: block; }
+  .app.is-loading #reload .ic-reload { display: none; }
+  .app.is-loading #reload .ic-stop { display: block; }
+  .app.is-loading #reload { color: var(--text); }
+
+  .omni {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 34px;
+    margin-left: 4px;
+    padding: 0 5px 0 11px;
+    background: var(--bg-field);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    transition: border-color 130ms ease, box-shadow 130ms ease, background-color 130ms ease;
+  }
+
+  .omni:hover { border-color: var(--line-strong); }
+
+  .omni:focus-within {
+    background: #0d1218;
+    border-color: rgba(45, 212, 191, 0.78);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .omni-icon {
+    flex: 0 0 16px;
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-faint);
+  }
+
+  .omni-icon svg { width: 15px; height: 15px; display: block; }
+  .omni-icon .ic-lock { display: none; width: 13px; height: 13px; }
+  .omni[data-scheme="secure"] .ic-globe { display: none; }
+  .omni[data-scheme="secure"] .ic-lock { display: block; color: var(--accent); }
+
+  .omni input {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    height: 30px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    letter-spacing: 0.1px;
+    caret-color: var(--accent);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .omni input::placeholder { color: var(--text-faint); opacity: 1; }
+  .omni input::selection { background: rgba(45, 212, 191, 0.32); color: #fff; }
+
+  .go-btn {
+    flex: 0 0 26px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: var(--text-faint);
+    opacity: 0.55;
+    cursor: default;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .go-btn svg { width: 15px; height: 15px; display: block; }
+  .omni.has-text .go-btn { color: var(--accent); opacity: 1; }
+  .go-btn:hover { background: rgba(45, 212, 191, 0.14); color: var(--focus); opacity: 1; }
+  .go-btn:active { background: rgba(45, 212, 191, 0.24); }
+  .go-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+  /* ---------- Loading indicator (2px) ---------- */
+
+  .progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 140ms linear;
+  }
+
+  .app.is-loading .progress { opacity: 1; }
+
+  .progress-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 36%;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+    box-shadow: 0 0 8px rgba(45, 212, 191, 0.55);
+    animation: oni-progress 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  @keyframes oni-progress {
+    0%   { left: -38%; }
+    100% { left: 100%; }
+  }
+
+  /* ---------- Status toast (bloqueios/avisos da policy) ---------- */
+
+  .status {
+    position: absolute;
+    left: 50%;
+    bottom: 4px;
+    transform: translate(-50%, 6px);
+    max-width: calc(100% - 32px);
+    padding: 5px 12px;
+    border-radius: 7px;
+    border: 1px solid #7f1d1d;
+    background: #2a1417;
+    color: #fecaca;
+    font-size: 12px;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 20;
+    transition: opacity 140ms ease, transform 140ms ease;
+  }
+
+  .status.is-visible {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+    .progress-bar {
+      animation: none;
+      left: 0;
+      width: 100%;
+      opacity: 0.85;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="app" class="app">
+  <div class="tabstrip">
+    <div id="tabs" class="tabs" role="tablist" aria-label="Abas"></div>
+    <button id="newTab" class="new-tab" type="button" title="Nova aba" aria-label="Nova aba">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+  </div>
+
+  <div class="toolbar">
+    <div class="nav" role="group" aria-label="Navegação">
+      <button id="back" class="icon-btn" type="button" title="Voltar" aria-label="Voltar" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M19 12H5"/><path d="M11 6l-6 6 6 6"/></svg>
+      </button>
+      <button id="forward" class="icon-btn" type="button" title="Avançar" aria-label="Avançar" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
+      </button>
+      <button id="reload" class="icon-btn" type="button" title="Recarregar" aria-label="Recarregar" data-action="reload">
+        <svg class="ic-reload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+        <svg class="ic-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+
+    <div id="omni" class="omni" data-scheme="open">
+      <span class="omni-icon" aria-hidden="true">
+        <svg class="ic-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 2.5 4 5.5 4 9s-1.4 6.5-4 9c-2.6-2.5-4-5.5-4-9s1.4-6.5 4-9z"/></svg>
+        <svg class="ic-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+      </span>
+      <input id="omnibox" type="text" aria-label="Barra de endereço" placeholder="Pesquisar ou digitar endereço" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" inputmode="url">
+      <button id="go" class="go-btn" type="button" title="Ir" aria-label="Ir">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="progress" id="progress" aria-hidden="true"><div class="progress-bar"></div></div>
+  <div class="status" id="status" role="status" aria-live="polite"></div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var ICON = {
+    globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 2.5 4 5.5 4 9s-1.4 6.5-4 9c-2.6-2.5-4-5.5-4-9s1.4-6.5 4-9z"/></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+  };
+
+  var DEFAULT_TITLE = "Nova aba";
+  var BLANK_URL = "about:blank";
+  var SECURE_RE = /^https:\/\//i;
+  var DEFAULT_TITLE_RE = /^(nova aba|new tab)?$/i;
+
+  /* ---------- DOM refs ---------- */
+
+  var app = document.getElementById("app");
+  var tabsEl = document.getElementById("tabs");
+  var newTabBtn = document.getElementById("newTab");
+  var backBtn = document.getElementById("back");
+  var fwdBtn = document.getElementById("forward");
+  var reloadBtn = document.getElementById("reload");
+  var omni = document.getElementById("omni");
+  var input = document.getElementById("omnibox");
+  var goBtn = document.getElementById("go");
+  var statusEl = document.getElementById("status");
+
+  /* ---------- State ---------- */
+
+  var state = {
+    activeTabId: 1,
+    status: "",
+    tabs: [{ id: 1, title: DEFAULT_TITLE, url: "", loading: false, canGoBack: false, canGoForward: false }]
+  };
+  var dirty = false;      // user edited the omnibox since the last programmatic set
+  var tabsSig = null;     // last rendered tab-strip signature
+  var statusTimer = 0;    // auto-hide do toast de status
+  var lastStatus = "";    // texto do toast visível
+
+  /* ---------- Helpers ---------- */
+
+  function activeTabOf(s) {
+    if (!s || !Array.isArray(s.tabs)) return null;
+    for (var i = 0; i < s.tabs.length; i++) {
+      if (s.tabs[i] && s.tabs[i].id === s.activeTabId) return s.tabs[i];
+    }
+    return s.tabs.length ? s.tabs[0] : null;
+  }
+
+  function toTab(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.id === null || raw.id === undefined || raw.id === "") return null;
+    var id = Number(raw.id);
+    if (!isFinite(id)) return null;
+    return {
+      id: id,
+      title: typeof raw.title === "string" ? raw.title : "",
+      url: typeof raw.url === "string" ? raw.url : "",
+      loading: raw.loading === true,
+      canGoBack: raw.canGoBack === true,
+      canGoForward: raw.canGoForward === true
+    };
+  }
+
+  function normalizeState(msg) {
+    var src = msg && typeof msg === "object" ? msg : {};
+    var rawTabs = Array.isArray(src.tabs) ? src.tabs : [];
+    var tabs = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < rawTabs.length; i++) {
+      var t = toTab(rawTabs[i]);
+      if (!t || seen[t.id]) continue;
+      seen[t.id] = true;
+      tabs.push(t);
+    }
+    var wanted = Number(src.activeTabId);
+    var active = null;
+    if (tabs.length) {
+      for (var j = 0; j < tabs.length; j++) {
+        if (tabs[j].id === wanted) { active = tabs[j]; break; }
+      }
+      if (!active) active = tabs[0];
+    }
+    return {
+      activeTabId: active ? active.id : null,
+      status: typeof src.status === "string" ? src.status : "",
+      tabs: tabs
+    };
+  }
+
+  function displayUrl(url) {
+    var u = typeof url === "string" ? url : "";
+    return u === BLANK_URL ? "" : u;
+  }
+
+  function isSecure(url) {
+    return SECURE_RE.test(url);
+  }
+
+  function send(msg) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(msg));
+        return true;
+      }
+    } catch (err) {
+      console.debug("[oni] ipc error", err);
+    }
+    console.debug("[oni] message (sem ipc)", msg);
+    return false;
+  }
+
+  function hueFor(key) {
+    var h = 0;
+    for (var i = 0; i < key.length; i++) {
+      h = (h * 31 + key.charCodeAt(i)) % 360;
+    }
+    return h;
+  }
+
+  function firstLetter(label) {
+    var m = null;
+    try { m = label.match(/[\p{L}\p{N}]/u); } catch (err) { m = null; }
+    if (m) return m[0].toUpperCase();
+    var chars = Array.from ? Array.from(label) : label.split("");
+    return (chars[0] || "?").toUpperCase();
+  }
+
+  function tabLabel(t) {
+    var title = (t.title || "").replace(/\s+/g, " ").trim();
+    if (title) return title;
+    var url = (t.url || "").trim();
+    if (url && url !== BLANK_URL) return url;
+    return DEFAULT_TITLE;
+  }
+
+  function tabUsesGlobe(t) {
+    return DEFAULT_TITLE_RE.test((t.title || "").trim());
+  }
+
+  function refreshOmniVisual() {
+    var v = input.value || "";
+    omni.classList.toggle("has-text", v.length > 0);
+    omni.setAttribute("data-scheme", isSecure(v.replace(/^\s+/, "")) ? "secure" : "open");
+  }
+
+  function setOmniboxValue(value) {
+    var v = typeof value === "string" ? value : "";
+    if (input.value !== v) input.value = v;
+    dirty = false;
+    refreshOmniVisual();
+  }
+
+  function buildTab(t, isActive) {
+    var label = tabLabel(t);
+    var globe = tabUsesGlobe(t);
+
+    var el = document.createElement("div");
+    el.className = "tab" + (isActive ? " is-active" : "");
+    el.setAttribute("role", "tab");
+    el.setAttribute("aria-selected", isActive ? "true" : "false");
+    el.setAttribute("data-tab-id", String(t.id));
+    el.setAttribute("aria-label", (isActive ? "Aba ativa: " : "Aba: ") + label);
+    el.tabIndex = 0;
+    el.title = (t.url && t.url !== BLANK_URL) ? label + "\n" + t.url : label;
+
+    var icon = document.createElement("span");
+    icon.className = "tab-icon" + (globe ? " is-globe" : " is-letter");
+    icon.setAttribute("aria-hidden", "true");
+    if (globe) {
+      icon.innerHTML = ICON.globe;
+    } else {
+      icon.style.background = "hsl(" + hueFor(label + ":" + t.id) + " 48% 34%)";
+      icon.textContent = firstLetter(label);
+    }
+    el.appendChild(icon);
+
+    var titleEl = document.createElement("span");
+    titleEl.className = "tab-title";
+    titleEl.textContent = label;
+    el.appendChild(titleEl);
+
+    var close = document.createElement("button");
+    close.type = "button";
+    close.className = "tab-close";
+    close.tabIndex = isActive ? 0 : -1;
+    close.title = "Fechar aba";
+    close.setAttribute("aria-label", "Fechar aba");
+    close.innerHTML = ICON.close;
+    close.addEventListener("click", function (e) {
+      e.stopPropagation();
+      e.preventDefault();
+      send({ type: "closeTab", tabId: t.id });
+    });
+    el.appendChild(close);
+
+    el.addEventListener("click", function () {
+      send({ type: "selectTab", tabId: t.id });
+    });
+    el.addEventListener("keydown", function (e) {
+      if (e.target !== el) return;
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        send({ type: "selectTab", tabId: t.id });
+      }
+    });
+
+    return el;
+  }
+
+  function renderTabs() {
+    var activeId = state.activeTabId;
+    var parts = [];
+    for (var i = 0; i < state.tabs.length; i++) {
+      var t = state.tabs[i];
+      parts.push(t.id + "\u0001" + (t.id === activeId ? "1" : "0") + "\u0001" + t.title + "\u0001" + t.url);
+    }
+    var sig = parts.join("\u0002");
+    if (sig === tabsSig) return;
+    tabsSig = sig;
+
+    var prevFocusId = null;
+    var ae = document.activeElement;
+    if (ae && ae.classList && ae.classList.contains("tab")) {
+      prevFocusId = ae.getAttribute("data-tab-id");
+    }
+
+    var frag = document.createDocumentFragment();
+    for (var j = 0; j < state.tabs.length; j++) {
+      frag.appendChild(buildTab(state.tabs[j], state.tabs[j].id === activeId));
+    }
+    tabsEl.replaceChildren(frag);
+
+    if (prevFocusId !== null) {
+      for (var k = 0; k < tabsEl.children.length; k++) {
+        var child = tabsEl.children[k];
+        if (child.getAttribute("data-tab-id") === prevFocusId) {
+          try { child.focus({ preventScroll: true }); } catch (err) { try { child.focus(); } catch (e2) {} }
+          break;
+        }
+      }
+    }
+  }
+
+  function showStatus(text) {
+    var msg = typeof text === "string" ? text.trim() : "";
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = 0; }
+    if (!msg) {
+      lastStatus = "";
+      statusEl.classList.remove("is-visible");
+      return;
+    }
+    if (msg !== lastStatus || !statusEl.classList.contains("is-visible")) {
+      lastStatus = msg;
+      statusEl.textContent = msg;
+      statusEl.classList.add("is-visible");
+    }
+    statusTimer = setTimeout(function () {
+      statusEl.classList.remove("is-visible");
+      lastStatus = "";
+      statusTimer = 0;
+    }, 6000);
+  }
+
+  function updateControls(active) {
+    backBtn.disabled = !(active && active.canGoBack);
+    fwdBtn.disabled = !(active && active.canGoForward);
+
+    var loading = !!(active && active.loading);
+    app.classList.toggle("is-loading", loading);
+
+    var label = loading ? "Parar" : "Recarregar";
+    if (reloadBtn.title !== label) {
+      reloadBtn.title = label;
+      reloadBtn.setAttribute("aria-label", label);
+    }
+    reloadBtn.setAttribute("data-action", loading ? "stop" : "reload");
+  }
+
+  function applyState(msg) {
+    var prev = state;
+    var prevActive = activeTabOf(prev);
+    var next = normalizeState(msg);
+    var nextActive = activeTabOf(next);
+
+    var prevId = prevActive ? prevActive.id : null;
+    var nextId = nextActive ? nextActive.id : null;
+    var activeChanged = prevId !== nextId;
+
+    state = next;
+    if (activeChanged) dirty = false;
+    showStatus(next.status);
+
+    var focused = document.activeElement === input;
+    // User edits win while the omnibox is focused and dirty on the same tab;
+    // switching tabs, blurring, or an untouched field all re-sync from state.
+    var shouldSync = activeChanged || !focused || !dirty;
+    if (shouldSync) {
+      setOmniboxValue(displayUrl(nextActive ? nextActive.url : ""));
+    }
+
+    updateControls(nextActive);
+    renderTabs();
+  }
+
+  function dispatch(msg) {
+    try {
+      if (typeof msg === "string") {
+        try { msg = JSON.parse(msg); } catch (err) { return; }
+      }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.event === "state") applyState(msg);
+    } catch (err) {
+      console.debug("[oni] dispatch error", err);
+    }
+  }
+
+  function focusOmnibox() {
+    try { input.focus({ preventScroll: true }); } catch (err) { try { input.focus(); } catch (e2) {} }
+    try { input.select(); } catch (err2) {}
+  }
+
+  function getState() {
+    try { return JSON.parse(JSON.stringify(state)); } catch (err) { return state; }
+  }
+
+  function submitOmnibox() {
+    var url = (input.value || "").replace(/^\s+|\s+$/g, "");
+    if (url) {
+      send({ type: "navigate", url: url });
+    }
+    dirty = false;
+    input.blur();
+    goBtn.blur();
+  }
+
+  function resetOmnibox() {
+    var active = activeTabOf(state);
+    dirty = false;
+    input.value = displayUrl(active ? active.url : "");
+    refreshOmniVisual();
+  }
+
+  function closeActiveTab() {
+    var active = activeTabOf(state);
+    if (active) send({ type: "closeTab", tabId: active.id });
+  }
+
+  /* ---------- Bridge (defined before any listener) ---------- */
+
+  window.__oni = {
+    dispatch: dispatch,
+    focusOmnibox: focusOmnibox,
+    getState: getState
+  };
+
+  /* ---------- Events ---------- */
+
+  newTabBtn.addEventListener("click", function () {
+    send({ type: "newTab" });
+  });
+
+  backBtn.addEventListener("click", function () {
+    if (!backBtn.disabled) send({ type: "back" });
+  });
+
+  fwdBtn.addEventListener("click", function () {
+    if (!fwdBtn.disabled) send({ type: "forward" });
+  });
+
+  reloadBtn.addEventListener("click", function () {
+    var action = reloadBtn.getAttribute("data-action") === "stop" ? "stop" : "reload";
+    send({ type: action });
+  });
+
+  goBtn.addEventListener("click", function () {
+    submitOmnibox();
+  });
+
+  input.addEventListener("input", function () {
+    dirty = true;
+    refreshOmniVisual();
+  });
+
+  input.addEventListener("keydown", function (e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitOmnibox();
+    } else if (e.key === "Escape" || e.key === "Esc") {
+      e.preventDefault();
+      resetOmnibox();
+    }
+  });
+
+  window.addEventListener("keydown", function (e) {
+    if (e.defaultPrevented) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    var key = "";
+    if (e.code === "KeyT") key = "t";
+    else if (e.code === "KeyW") key = "w";
+    else if (e.code === "KeyL") key = "l";
+    else key = (e.key || "").toLowerCase();
+
+    if (key === "t") {
+      e.preventDefault();
+      send({ type: "newTab" });
+    } else if (key === "w") {
+      e.preventDefault();
+      closeActiveTab();
+    } else if (key === "l") {
+      e.preventDefault();
+      focusOmnibox();
+    }
+  });
+
+  /* ---------- Initial paint (standalone default state) ---------- */
+
+  var boot = activeTabOf(state);
+  updateControls(boot);
+  renderTabs();
+  setOmniboxValue(displayUrl(boot ? boot.url : ""));
+})();
+</script>
+</body>
+</html>
