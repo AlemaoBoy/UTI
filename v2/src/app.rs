@@ -25,12 +25,15 @@ use wry::{
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
     COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PERMISSION_STATE_DENY,
-    COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 #[cfg(windows)]
-use webview2_com::{take_pwstr, NavigationCompletedEventHandler, PermissionRequestedEventHandler};
+use webview2_com::{
+    take_pwstr, NavigationCompletedEventHandler, PermissionRequestedEventHandler,
+    WebResourceRequestedEventHandler,
+};
 #[cfg(windows)]
-use windows_core::{BOOL, PWSTR};
+use windows_core::{BOOL, PCWSTR, PWSTR};
 
 use oni_about::{
     AdblockBlockedView, AdblockHostRow, AdblockSourceRow, AdblockStatsView, Data as AboutData,
@@ -297,18 +300,38 @@ pub fn permission_kind_key(kind: i32) -> &'static str {
     }
 }
 
+/// Reduz o `Referer` à origem (`esquema://host[:porta]/`), como o
+/// `strict-origin` do Referrer-Policy. `None` para valores que não são
+/// http(s) (ex.: vazio, `about:client`).
+pub fn trim_referrer_value(referrer: &str) -> Option<String> {
+    let parsed = Url::parse(referrer.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str()?;
+    let origin = parsed.origin();
+    if origin.is_tuple() {
+        Some(format!("{}/", origin.ascii_serialization()))
+    } else {
+        None
+    }
+}
+
 /// Plugados depois do build da aba (COM WebView2):
 /// - `NavigationCompleted`: histórico só em sucesso; falha em navegação
 ///   externa redireciona a aba para `oni://error`.
 /// - `PermissionRequested`: aplica as regras de `PermissionStore` por host;
 ///   sem regra, vale `deny_default`.
+/// - `WebResourceRequested`: com `trim_referrer` ligado em runtime, reduz o
+///   cabeçalho `Referer` à origem antes da requisição sair.
 #[cfg(windows)]
 fn attach_tab_hooks(
     webview: &WebView,
     id: u64,
     proxy: EventLoopProxy<UserEvent>,
     permissions: Arc<Mutex<PermissionStore>>,
-    deny_default: bool,
+    deny_default: Arc<AtomicBool>,
+    trim_referrer: Arc<AtomicBool>,
 ) {
     let core = webview.webview();
     let mut token: i64 = 0;
@@ -342,10 +365,12 @@ fn attach_tab_hooks(
     }
 
     let mut token: i64 = 0;
+    let deny_flag = deny_default.clone();
     let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
         let Some(args) = args else {
             return Ok(());
         };
+        let deny_default = deny_flag.load(Ordering::Relaxed);
         let mut raw_uri = PWSTR::null();
         let uri = if unsafe { args.Uri(&mut raw_uri) }.is_ok() {
             take_pwstr(raw_uri)
@@ -376,6 +401,51 @@ fn attach_tab_hooks(
     if let Err(err) = unsafe { core.add_PermissionRequested(&perm_handler, &mut token) } {
         eprintln!("[oni] add_PermissionRequested falhou: {err}");
     }
+
+    let referrer_flag = trim_referrer.clone();
+    let referrer_handler =
+        WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            if !referrer_flag.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Ok(request) = (unsafe { args.Request() }) else {
+                return Ok(());
+            };
+            let Ok(headers) = (unsafe { request.Headers() }) else {
+                return Ok(());
+            };
+            let name: Vec<u16> = "Referer\0".encode_utf16().collect();
+            let mut raw = PWSTR::null();
+            if unsafe { headers.GetHeader(PCWSTR(name.as_ptr()), &mut raw) }.is_ok() {
+                let current = take_pwstr(raw);
+                if let Some(trimmed) = trim_referrer_value(&current) {
+                    if trimmed != current {
+                        let value: Vec<u16> =
+                            trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+                        let _ = unsafe {
+                            headers.SetHeader(PCWSTR(name.as_ptr()), PCWSTR(value.as_ptr()))
+                        };
+                    }
+                }
+            }
+            Ok(())
+        }));
+    let mut token: i64 = 0;
+    if let Err(err) = unsafe { core.add_WebResourceRequested(&referrer_handler, &mut token) } {
+        eprintln!("[oni] add_WebResourceRequested falhou: {err}");
+    }
+    let filter: Vec<u16> = "*\0".encode_utf16().collect();
+    if let Err(err) = unsafe {
+        core.AddWebResourceRequestedFilter(
+            PCWSTR(filter.as_ptr()),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        )
+    } {
+        eprintln!("[oni] AddWebResourceRequestedFilter falhou: {err}");
+    }
 }
 
 /// Instantâneo compartilhado entre o app e o handler do protocolo `oni`
@@ -389,6 +459,9 @@ pub struct AboutState {
     pub disable_quic: bool,
     pub disable_webrtc: bool,
     pub deny_device_permissions: bool,
+    pub https_only: bool,
+    pub block_third_party_cookies: bool,
+    pub trim_referrer: bool,
     pub history: Vec<HistoryRow>,
     pub downloads: Vec<DownloadRow>,
     pub permissions: Vec<PermissionRow>,
@@ -411,6 +484,9 @@ impl AboutState {
             disable_quic: self.disable_quic,
             disable_webrtc: self.disable_webrtc,
             deny_device_permissions: self.deny_device_permissions,
+            https_only: self.https_only,
+            block_third_party_cookies: self.block_third_party_cookies,
+            trim_referrer: self.trim_referrer,
             history: self.history.clone(),
             downloads: self.downloads.clone(),
             permissions: self.permissions.clone(),
@@ -575,6 +651,10 @@ pub fn browser_args(proxy_port: u16, settings: &Settings) -> String {
         // WebRTC não pode usar UDP fora do proxy (vazamento de IP real).
         args.push_str(" --force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         args.push_str(" --webrtc-ip-handling-policy=disable_non_proxied_udp");
+    }
+    if settings.privacy.block_third_party_cookies {
+        // Fase de bloqueio de cookies de terceiros do Chromium (WebView2 lab).
+        args.push_str(" --test-third-party-cookie-phaseout");
     }
     args
 }
@@ -972,6 +1052,7 @@ pub struct Smoke {
     pub saw_downloads_load: bool,
     pub saw_permissions_load: bool,
     pub saw_adblock_load: bool,
+    pub saw_settings_load: bool,
     pub saw_error_load: bool,
     pub last_eval: Option<(String, String)>,
 }
@@ -991,6 +1072,7 @@ impl Smoke {
             saw_downloads_load: false,
             saw_permissions_load: false,
             saw_adblock_load: false,
+            saw_settings_load: false,
             saw_error_load: false,
             last_eval: None,
         }
@@ -1111,6 +1193,8 @@ pub struct App {
     tor_dont_ask: bool,
     tor_ready_flag: Arc<AtomicBool>,
     route_all_flag: Arc<AtomicBool>,
+    trim_referrer_flag: Arc<AtomicBool>,
+    deny_permissions_flag: Arc<AtomicBool>,
     about_state: Arc<Mutex<AboutState>>,
     about_history: Vec<HistoryRow>,
     downloads: Vec<DownloadRow>,
@@ -1184,6 +1268,7 @@ impl App {
         let netd = Netd::start(
             NetdBuilder::new(&data_dir)
                 .route_clearnet_via_tor(route_all)
+                .https_only(settings.privacy.https_only)
                 .adblock_enabled(settings.adblock.enabled)
                 .adblock_allowlist(settings.adblock.allowlist.clone())
                 .on_event(move |ev| {
@@ -1269,6 +1354,9 @@ impl App {
             disable_quic: settings.privacy.disable_quic,
             disable_webrtc: settings.privacy.disable_webrtc,
             deny_device_permissions: settings.privacy.deny_device_permissions,
+            https_only: settings.privacy.https_only,
+            block_third_party_cookies: settings.privacy.block_third_party_cookies,
+            trim_referrer: settings.privacy.trim_referrer,
             history: about_history.clone(),
             downloads: Vec::new(),
             permissions: about_permissions,
@@ -1306,6 +1394,10 @@ impl App {
             tor_dont_ask: false,
             tor_ready_flag: Arc::new(AtomicBool::new(false)),
             route_all_flag: Arc::new(AtomicBool::new(route_all)),
+            trim_referrer_flag: Arc::new(AtomicBool::new(settings.privacy.trim_referrer)),
+            deny_permissions_flag: Arc::new(AtomicBool::new(
+                settings.privacy.deny_device_permissions,
+            )),
             about_state,
             about_history,
             downloads: Vec::new(),
@@ -1470,7 +1562,11 @@ impl App {
 
     /// Atualiza o snapshot usado pelo protocolo `oni` (config, Tor, histórico).
     fn sync_about(&mut self) {
-        let settings = self.config.settings();
+        let settings = self.config.settings().clone();
+        self.trim_referrer_flag
+            .store(settings.privacy.trim_referrer, Ordering::Relaxed);
+        self.deny_permissions_flag
+            .store(settings.privacy.deny_device_permissions, Ordering::Relaxed);
         let tor = self.tor_about_view();
         let Ok(mut guard) = self.about_state.lock() else {
             return;
@@ -1482,6 +1578,9 @@ impl App {
         guard.disable_quic = settings.privacy.disable_quic;
         guard.disable_webrtc = settings.privacy.disable_webrtc;
         guard.deny_device_permissions = settings.privacy.deny_device_permissions;
+        guard.https_only = settings.privacy.https_only;
+        guard.block_third_party_cookies = settings.privacy.block_third_party_cookies;
+        guard.trim_referrer = settings.privacy.trim_referrer;
         guard.history = self.about_history.clone();
         guard.downloads = self.downloads.clone();
         guard.permissions = self
@@ -1663,6 +1762,8 @@ impl App {
         let args = browser_args(self.proxy_port, self.config.settings());
         let tor_ready_flag = self.tor_ready_flag.clone();
         let route_all_flag = self.route_all_flag.clone();
+        let trim_referrer_flag = self.trim_referrer_flag.clone();
+        let deny_permissions_flag = self.deny_permissions_flag.clone();
         let about_protocol = self.about_state.clone();
         let downloads_dir = self.downloads_dir.clone();
         let load_url = loadable_url(url);
@@ -1778,8 +1879,14 @@ impl App {
 
         match builder.build_as_child(&self.window) {
             Ok(webview) => {
-                let deny_default = self.config.settings().privacy.deny_device_permissions;
-                attach_tab_hooks(&webview, id, self.proxy.clone(), self.permissions.clone(), deny_default);
+                attach_tab_hooks(
+                    &webview,
+                    id,
+                    self.proxy.clone(),
+                    self.permissions.clone(),
+                    deny_permissions_flag,
+                    trim_referrer_flag,
+                );
                 Some(webview)
             }
             Err(err) => {
@@ -2236,7 +2343,49 @@ impl App {
                 self.refresh_active_internal();
                 self.push_state();
             }
+            InternalRequest::SetHttpsOnly(enabled) => {
+                match self.config.update(|settings| {
+                    settings.privacy.https_only = enabled;
+                }) {
+                    Ok(()) => {
+                        self.netd_handle.set_https_only(enabled);
+                        self.status.clear();
+                    }
+                    Err(err) => {
+                        self.status = format!("Falha ao salvar configuração: {err}");
+                    }
+                }
+                self.sync_about();
+                self.refresh_active_internal();
+                self.push_state();
+            }
+            InternalRequest::SetDisableQuic(enabled) => {
+                self.set_privacy_flag(|privacy| privacy.disable_quic = enabled);
+            }
+            InternalRequest::SetDisableWebrtc(enabled) => {
+                self.set_privacy_flag(|privacy| privacy.disable_webrtc = enabled);
+            }
+            InternalRequest::SetDenyDevicePermissions(enabled) => {
+                self.set_privacy_flag(|privacy| privacy.deny_device_permissions = enabled);
+            }
+            InternalRequest::SetBlockThirdPartyCookies(enabled) => {
+                self.set_privacy_flag(|privacy| privacy.block_third_party_cookies = enabled);
+            }
+            InternalRequest::SetTrimReferrer(enabled) => {
+                self.set_privacy_flag(|privacy| privacy.trim_referrer = enabled);
+            }
         }
+    }
+
+    /// Persiste um ajuste de privacidade e sincroniza o estado exibido.
+    fn set_privacy_flag(&mut self, apply: impl FnOnce(&mut oni_config::PrivacySettings)) {
+        match self.config.update(|settings| apply(&mut settings.privacy)) {
+            Ok(()) => self.status.clear(),
+            Err(err) => self.status = format!("Falha ao salvar configuração: {err}"),
+        }
+        self.sync_about();
+        self.refresh_active_internal();
+        self.push_state();
     }
 
     fn handle_content_action(&mut self, action: ContentAction) {
@@ -2313,6 +2462,8 @@ impl App {
                         smoke.saw_permissions_load = true;
                     } else if tab_url == "oni://adblock" {
                         smoke.saw_adblock_load = true;
+                    } else if tab_url == "oni://configuracoes" {
+                        smoke.saw_settings_load = true;
                     } else if tab_url.starts_with("oni://error") {
                         smoke.saw_error_load = true;
                     }
@@ -3649,9 +3800,186 @@ impl App {
                     if !text.contains("Nenhum site na allowlist.") {
                         self.fail_smoke(&format!("allowlist não ficou vazia no DOM: {text}"), 1);
                     }
+                    // v2.6: página de configurações — toggles reais de
+                    // privacidade via IPC, persistência e aplicação em runtime.
+                    self.set_smoke_phase(57);
+                    self.post_from_chrome(r#"{"type":"navigate","url":"oni://configuracoes"}"#);
+                }
+            }
+            57 => {
+                let (url, _, loading) = self.active_tab_summary();
+                let saw = self.smoke.as_ref().is_some_and(|s| s.saw_settings_load);
+                if url == "oni://configuracoes" && saw && !loading {
+                    self.set_smoke_phase(58);
+                    self.eval_tab(
+                        "dom-settings-initial",
+                        "JSON.stringify({h1:(document.querySelector('h1')||{}).textContent||'',httpsOnly:(document.getElementById('https-only')||{}).checked===true,block3p:(document.getElementById('block-third-party-cookies')||{}).checked===true,trimRef:(document.getElementById('trim-referrer')||{}).checked===true,quic:(document.getElementById('disable-quic')||{}).checked===true,webrtc:(document.getElementById('disable-webrtc')||{}).checked===true,deny:(document.getElementById('deny-device-permissions')||{}).checked===true})",
+                    );
+                } else if since >= Duration::from_secs(10) {
+                    self.fail_smoke(
+                        &format!(
+                            "oni://configuracoes não abriu (url={url:?}, saw={saw}, loading={loading})"
+                        ),
+                        1,
+                    );
+                }
+            }
+            58 => {
+                if let Some(result) = self.smoke_take_eval("dom-settings-initial") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let h1 = value.get("h1").and_then(|v| v.as_str()).unwrap_or("");
+                    let checks = [
+                        ("httpsOnly", "https-only"),
+                        ("block3p", "block-third-party-cookies"),
+                        ("trimRef", "trim-referrer"),
+                        ("quic", "disable-quic"),
+                        ("webrtc", "disable-webrtc"),
+                        ("deny", "deny-device-permissions"),
+                    ];
+                    if h1 != "Configurações" {
+                        self.fail_smoke(
+                            &format!("título da página de configurações inesperado: {h1:?}"),
+                            1,
+                        );
+                    }
+                    for (key, id) in checks {
+                        if !value.get(key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                            self.fail_smoke(
+                                &format!("toggle {id} deveria começar marcado (payload={value})"),
+                                1,
+                            );
+                        }
+                    }
+                    self.set_smoke_phase(59);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"setHttpsOnly","enabled":false}"#,
+                    );
+                }
+            }
+            59 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg = self.config.settings().privacy.https_only;
+                    let live = self.netd_handle.https_only();
+                    if cfg || live {
+                        self.fail_smoke(
+                            &format!("setHttpsOnly off não aplicou: config={cfg} netd={live}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(60);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"setTrimReferrer","enabled":false}"#,
+                    );
+                }
+            }
+            60 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg = self.config.settings().privacy.trim_referrer;
+                    let flag = self.trim_referrer_flag.load(Ordering::Relaxed);
+                    if cfg || flag {
+                        self.fail_smoke(
+                            &format!("setTrimReferrer off não aplicou: config={cfg} flag={flag}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(61);
+                    self.eval_tab(
+                        "dom-settings-off",
+                        "JSON.stringify({httpsOnly:(document.getElementById('https-only')||{}).checked===true,trimRef:(document.getElementById('trim-referrer')||{}).checked===true,block3p:(document.getElementById('block-third-party-cookies')||{}).checked===true})",
+                    );
+                }
+            }
+            61 => {
+                if let Some(result) = self.smoke_take_eval("dom-settings-off") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let https = value.get("httpsOnly").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let trim = value.get("trimRef").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let block3p = value
+                        .get("block3p")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if https || trim || !block3p {
+                        self.fail_smoke(
+                            &format!("DOM após desligar não refletiu estado: {value}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(62);
+                    self.post_from_tab(r#"{"type":"internal","action":"setHttpsOnly","enabled":true}"#);
+                }
+            }
+            62 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg = self.config.settings().privacy.https_only;
+                    let live = self.netd_handle.https_only();
+                    if !cfg || !live {
+                        self.fail_smoke(
+                            &format!("setHttpsOnly on não restaurou: config={cfg} netd={live}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(63);
+                    self.post_from_tab(
+                        r#"{"type":"internal","action":"setTrimReferrer","enabled":true}"#,
+                    );
+                }
+            }
+            63 => {
+                if since >= Duration::from_millis(800) {
+                    let cfg = self.config.settings().privacy.trim_referrer;
+                    let flag = self.trim_referrer_flag.load(Ordering::Relaxed);
+                    if !cfg || !flag {
+                        self.fail_smoke(
+                            &format!("setTrimReferrer on não restaurou: config={cfg} flag={flag}"),
+                            1,
+                        );
+                    }
+                    let persisted = std::fs::read_to_string(self.config.path())
+                        .unwrap_or_default();
+                    if !persisted.contains("\"https_only\": true")
+                        || !persisted.contains("\"trim_referrer\": true")
+                    {
+                        self.fail_smoke(
+                            &format!("config.json não persistiu os toggles: {persisted}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(64);
+                    self.post_from_chrome(r#"{"type":"reload"}"#);
+                }
+            }
+            64 => {
+                if since >= Duration::from_millis(1000) {
+                    self.set_smoke_phase(65);
+                    self.eval_tab(
+                        "dom-settings-restored",
+                        "JSON.stringify({httpsOnly:(document.getElementById('https-only')||{}).checked===true,trimRef:(document.getElementById('trim-referrer')||{}).checked===true})",
+                    );
+                }
+            }
+            65 => {
+                if let Some(result) = self.smoke_take_eval("dom-settings-restored") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let https = value.get("httpsOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let trim = value.get("trimRef").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !https || !trim {
+                        self.fail_smoke(
+                            &format!("DOM após recarregar não restaurou os toggles: {value}"),
+                            1,
+                        );
+                    }
                     let title = self.active_tab_summary().1;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status
@@ -3692,6 +4020,7 @@ mod tests {
         assert!(args.contains("--disable-quic"));
         assert!(args.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(args.contains("--webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        assert!(args.contains("--test-third-party-cookie-phaseout"));
         assert!(args.contains("--dns-prefetch-disable"));
         assert!(args.contains("--disable-background-networking"));
         assert!(args.contains("--no-pings"));
@@ -3716,11 +4045,34 @@ mod tests {
             disable_quic: false,
             disable_webrtc: false,
             deny_device_permissions: true,
+            block_third_party_cookies: false,
+            ..PrivacySettings::default()
         };
         let args = browser_args(1234, &settings);
         assert!(!args.contains("--disable-quic"));
         assert!(!args.contains("disable_non_proxied_udp"));
+        assert!(!args.contains("--test-third-party-cookie-phaseout"));
         assert!(args.contains("--proxy-server=socks5://127.0.0.1:1234"));
+    }
+
+    #[test]
+    fn trim_referrer_value_reduces_to_origin() {
+        assert_eq!(
+            trim_referrer_value("https://example.com/a/b?x=1#frag").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            trim_referrer_value("http://sub.example.com:8080/deep/path").as_deref(),
+            Some("http://sub.example.com:8080/")
+        );
+        assert_eq!(
+            trim_referrer_value("https://example.com:443/x").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(trim_referrer_value(""), None);
+        assert_eq!(trim_referrer_value("about:client"), None);
+        assert_eq!(trim_referrer_value("file:///C:/x"), None);
+        assert_eq!(trim_referrer_value("not a url"), None);
     }
 
     #[test]
@@ -3843,6 +4195,9 @@ mod tests {
             disable_quic: true,
             disable_webrtc: true,
             deny_device_permissions: true,
+            https_only: true,
+            block_third_party_cookies: true,
+            trim_referrer: true,
             history: vec![HistoryRow {
                 title: "Example".into(),
                 url: "https://example.com/".into(),
@@ -4030,6 +4385,9 @@ mod tests {
             disable_quic: true,
             disable_webrtc: true,
             deny_device_permissions: true,
+            https_only: true,
+            block_third_party_cookies: true,
+            trim_referrer: true,
             history: Vec::new(),
             downloads: vec![DownloadRow {
                 filename: "a.txt".into(),

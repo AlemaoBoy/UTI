@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "oni-v2"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "oni-about",
  "oni-adblock",

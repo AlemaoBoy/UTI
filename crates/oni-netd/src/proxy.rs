@@ -111,14 +111,17 @@ pub(crate) struct ConnectRequest {
 pub(crate) struct Shared {
     pub tor_state: TorState,
     pub route_clearnet_via_tor: bool,
+    /// HTTPS-Only: redireciona HTTP puro (porta 80) para HTTPS.
+    pub https_only: bool,
     pub engine: Option<Arc<dyn TorEngine>>,
 }
 
 impl Shared {
-    pub(crate) fn new(route_clearnet_via_tor: bool) -> Self {
+    pub(crate) fn new(route_clearnet_via_tor: bool, https_only: bool) -> Self {
         Self {
             tor_state: TorState::Off,
             route_clearnet_via_tor,
+            https_only,
             engine: None,
         }
     }
@@ -199,6 +202,48 @@ fn parse_http_request_url(peeked: &[u8]) -> Option<String> {
         return None;
     }
     Some(format!("http://{host}{target}"))
+}
+
+/// Converte uma URL `http://` em texto claro no alvo `https://` equivalente
+/// para o redirecionamento do HTTPS-Only. Remove `:80` explícito da
+/// autoridade; retorna `None` se não for uma URL `http://` válida.
+fn https_upgrade_url(http_url: &str) -> Option<String> {
+    let rest = http_url.strip_prefix("http://")?;
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(split);
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('#')
+        || authority.contains('?')
+    {
+        return None;
+    }
+    let host = authority.strip_suffix(":80").unwrap_or(authority);
+    if host.is_empty() {
+        return None;
+    }
+    let mut path = suffix;
+    if path.is_empty() {
+        path = "/";
+    } else if !path.starts_with('/') {
+        let mut with_slash = String::with_capacity(path.len() + 1);
+        with_slash.push('/');
+        with_slash.push_str(path);
+        return Some(format!("https://{host}{with_slash}"));
+    }
+    Some(format!("https://{host}{path}"))
+}
+
+/// Resposta de redirecionamento do HTTPS-Only.
+fn https_only_redirect(location: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
 }
 
 /// Avalia uma requisição HTTP em texto claro contra o adblock.
@@ -409,11 +454,12 @@ pub(crate) async fn serve_connection(mut client: TcpStream, ctx: ProxyContext) {
         return;
     }
 
-    let (tor_state, route_all, engine) = {
+    let (tor_state, route_all, https_only, engine) = {
         let shared = ctx.shared.read().unwrap_or_else(|poison| poison.into_inner());
         (
             shared.tor_state.clone(),
             shared.route_clearnet_via_tor,
+            shared.https_only,
             shared.engine.clone(),
         )
     };
@@ -476,6 +522,18 @@ pub(crate) async fn serve_connection(mut client: TcpStream, ctx: ProxyContext) {
                 let _ = client.shutdown().await;
                 let _ = upstream.shutdown().await;
                 return;
+            }
+            // HTTPS-Only: só HTTP puro na porta 80; nunca TLS ou outros
+            // protocolos. `.onion` fica de fora (serviços onion costumam ser
+            // HTTP puro e não têm certificado válido).
+            if https_only && request.port == 80 && !is_onion_host(&request.host) {
+                if let Some(location) = https_upgrade_url(&url) {
+                    let response = https_only_redirect(&location);
+                    let _ = client.write_all(&response).await;
+                    let _ = client.shutdown().await;
+                    let _ = upstream.shutdown().await;
+                    return;
+                }
             }
         }
     }
@@ -595,6 +653,36 @@ mod tests {
         assert_eq!(decide_route("example.com", &ready, false), Route::Direct);
         assert_eq!(decide_route("onion.com", &ready, false), Route::Direct);
         assert_eq!(decide_route("foo.onion.example", &ready, false), Route::Direct);
+    }
+
+    #[test]
+    fn https_upgrade_url_builds_https_target() {
+        assert_eq!(
+            https_upgrade_url("http://example.com/path?x=1").as_deref(),
+            Some("https://example.com/path?x=1")
+        );
+        assert_eq!(
+            https_upgrade_url("http://example.com").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            https_upgrade_url("http://example.com:80/a/b").as_deref(),
+            Some("https://example.com/a/b")
+        );
+        assert_eq!(
+            https_upgrade_url("http://example.com?q=1").as_deref(),
+            Some("https://example.com/?q=1")
+        );
+        assert_eq!(
+            https_upgrade_url("http://example.com:8080/a").as_deref(),
+            Some("https://example.com:8080/a")
+        );
+        assert_eq!(https_upgrade_url("https://example.com/a"), None);
+        assert_eq!(https_upgrade_url("http://"), None);
+        assert_eq!(https_upgrade_url("http://:80/a"), None);
+        assert_eq!(https_upgrade_url("http://user@example.com/a"), None);
+        assert_eq!(https_upgrade_url("http://example.com/a b"), None);
+        assert_eq!(https_upgrade_url("http://example.com/\r\nX: y"), None);
     }
 
     #[test]

@@ -65,6 +65,9 @@ fn defaults_are_the_documented_values() {
     assert!(settings.privacy.disable_quic);
     assert!(settings.privacy.disable_webrtc);
     assert!(settings.privacy.deny_device_permissions);
+    assert!(settings.privacy.https_only);
+    assert!(settings.privacy.block_third_party_cookies);
+    assert!(settings.privacy.trim_referrer);
     assert!(settings.adblock.enabled);
     assert!(settings.adblock.allowlist.is_empty());
     settings.validate().unwrap();
@@ -105,6 +108,50 @@ fn adblock_settings_roundtrip_and_legacy_defaults() {
     let legacy = ConfigStore::open(legacy_path.clone()).unwrap();
     assert!(legacy.settings().adblock.enabled);
     assert!(legacy.settings().adblock.allowlist.is_empty());
+    assert!(!sibling(&legacy_path, ".bak").exists());
+}
+
+#[test]
+fn privacy_settings_roundtrip_and_legacy_defaults() {
+    let root = TempRoot::new("privacy-roundtrip");
+    let path = root.file();
+    let mut store = ConfigStore::open(path.clone()).unwrap();
+
+    store
+        .update(|s| {
+            s.privacy.https_only = false;
+            s.privacy.block_third_party_cookies = false;
+            s.privacy.trim_referrer = false;
+            s.privacy.disable_quic = false;
+        })
+        .unwrap();
+    let raw = read_json(&path);
+    assert_eq!(raw["schema_version"], serde_json::json!(SCHEMA_VERSION));
+    assert_eq!(raw["privacy"]["https_only"], serde_json::json!(false));
+    assert_eq!(
+        raw["privacy"]["block_third_party_cookies"],
+        serde_json::json!(false)
+    );
+    assert_eq!(raw["privacy"]["trim_referrer"], serde_json::json!(false));
+    assert_eq!(raw["privacy"]["disable_quic"], serde_json::json!(false));
+    let reopened = ConfigStore::open(path.clone()).unwrap();
+    assert!(!reopened.settings().privacy.https_only);
+    assert!(!reopened.settings().privacy.block_third_party_cookies);
+    assert!(!reopened.settings().privacy.trim_referrer);
+    assert!(!reopened.settings().privacy.disable_quic);
+
+    // Arquivo anterior aos campos novos: defaults preenchem sem virar backup.
+    let legacy_path = root.path().join("legacy.json");
+    fs::write(
+        &legacy_path,
+        br#"{"schema_version": 1, "privacy": {"disable_quic": false}}"#,
+    )
+    .unwrap();
+    let legacy = ConfigStore::open(legacy_path.clone()).unwrap();
+    assert!(!legacy.settings().privacy.disable_quic);
+    assert!(legacy.settings().privacy.https_only);
+    assert!(legacy.settings().privacy.block_third_party_cookies);
+    assert!(legacy.settings().privacy.trim_referrer);
     assert!(!sibling(&legacy_path, ".bak").exists());
 }
 

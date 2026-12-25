@@ -1,6 +1,6 @@
 use super::*;
 
-const ALL_PAGES: [Page; 11] = [
+const ALL_PAGES: [Page; 12] = [
     Page::Start,
     Page::Version,
     Page::Licenses,
@@ -10,6 +10,7 @@ const ALL_PAGES: [Page; 11] = [
     Page::Downloads,
     Page::Permissions,
     Page::Adblock,
+    Page::Settings,
     Page::Error,
     Page::NotFound,
 ];
@@ -46,6 +47,7 @@ fn page_url_is_exact_for_every_page() {
     assert_eq!(page_url(Page::Downloads), "oni://downloads");
     assert_eq!(page_url(Page::Permissions), "oni://permissoes");
     assert_eq!(page_url(Page::Adblock), "oni://adblock");
+    assert_eq!(page_url(Page::Settings), "oni://configuracoes");
     assert_eq!(page_url(Page::Error), "oni://error");
     assert_eq!(page_url(Page::NotFound), "oni://notfound");
     assert_eq!(ONI_SCHEME, "oni");
@@ -63,6 +65,7 @@ fn parse_oni_url_all_pages_and_variants() {
         ("downloads", Page::Downloads),
         ("permissoes", Page::Permissions),
         ("adblock", Page::Adblock),
+        ("configuracoes", Page::Settings),
         ("error", Page::Error),
     ];
     for (slug, page) in pairs {
@@ -152,6 +155,9 @@ fn parse_internal_input_about_aliases() {
         ("about:permissoes", "oni://permissoes"),
         ("about:permissions", "oni://permissoes"),
         ("about:adblock", "oni://adblock"),
+        ("about:configuracoes", "oni://configuracoes"),
+        ("about:settings", "oni://configuracoes"),
+        ("about:config", "oni://configuracoes"),
         ("about:start", "oni://start"),
         ("about:newtab", "oni://start"),
         ("about:home", "oni://start"),
@@ -190,7 +196,7 @@ fn parse_internal_input_rejects_unknown_and_non_internal() {
         "",
         "   ",
         "about:",
-        "about:config",
+        "about:unknown",
         "about:plugins",
         "about://tor",
         "about:tor.evil",
@@ -372,6 +378,7 @@ fn assert_safe_document(html: &str, page: Page) {
         ("oni://downloads", "Downloads"),
         ("oni://permissoes", "Permissões"),
         ("oni://adblock", "Adblock"),
+        ("oni://configuracoes", "Configurações"),
         ("oni://version", "Versão"),
         ("oni://licenses", "Licenças"),
     ];
@@ -872,6 +879,7 @@ fn start_page_empty_recent_and_search_form() {
 
     // Shortcuts grid and its descriptions.
     for (href, title) in [
+        ("oni://configuracoes", "Configurações"),
         ("oni://history", "Histórico"),
         ("oni://downloads", "Downloads"),
         ("oni://adblock", "Adblock"),
@@ -1272,10 +1280,66 @@ fn adblock_canonical_urls_and_workaround() {
         Some("http://oni.adblock")
     );
     assert!(Page::NAV.contains(&Page::Adblock));
+    assert!(Page::NAV.contains(&Page::Settings));
     let nav: Vec<Page> = Page::NAV.to_vec();
-    assert_eq!(nav.len(), 9);
+    assert_eq!(nav.len(), 10);
     assert_eq!(nav[0], Page::Start);
-    assert_eq!(nav[8], Page::Licenses);
+    assert_eq!(nav[7], Page::Settings);
+    assert_eq!(nav[9], Page::Licenses);
+}
+
+#[test]
+fn settings_page_has_real_privacy_toggles() {
+    let data = Data::default();
+    assert!(data.https_only && data.block_third_party_cookies && data.trim_referrer);
+    let html = render(Page::Settings, &data);
+    assert!(html.contains("<h1>Configurações</h1>"));
+    assert!(html.contains("href=\"oni://configuracoes\" aria-current=\"page\">"));
+    for (id, action) in [
+        ("https-only", "setHttpsOnly"),
+        ("block-third-party-cookies", "setBlockThirdPartyCookies"),
+        ("trim-referrer", "setTrimReferrer"),
+        ("disable-quic", "setDisableQuic"),
+        ("disable-webrtc", "setDisableWebrtc"),
+        ("deny-device-permissions", "setDenyDevicePermissions"),
+    ] {
+        assert!(
+            html.contains(&format!(
+                "<input type=\"checkbox\" id=\"{id}\" data-privacy-action=\"{action}\" checked>"
+            )),
+            "missing toggle {id}"
+        );
+    }
+    assert!(html.contains("data-privacy-action"));
+    assert!(html.contains("config.json"));
+    assert!(html.contains("HTTPS-Only"));
+    assert!(html.contains("Bloquear cookies de terceiros"));
+    assert!(html.contains("Reduzir Referer"));
+
+    let mut off = Data::default();
+    off.https_only = false;
+    off.block_third_party_cookies = false;
+    off.trim_referrer = false;
+    off.disable_quic = false;
+    off.disable_webrtc = false;
+    off.deny_device_permissions = false;
+    let html = render(Page::Settings, &off);
+    assert!(!html.contains("data-privacy-action=\"setHttpsOnly\" checked>"));
+    assert!(!html.contains("data-privacy-action=\"setBlockThirdPartyCookies\" checked>"));
+    assert!(!html.contains("data-privacy-action=\"setTrimReferrer\" checked>"));
+    assert!(!html.contains("data-privacy-action=\"setDisableQuic\" checked>"));
+    assert!(!html.contains("data-privacy-action=\"setDisableWebrtc\" checked>"));
+    assert!(!html.contains("data-privacy-action=\"setDenyDevicePermissions\" checked>"));
+
+    // Start page reflects the new protection chips.
+    let on = render(Page::Start, &Data::default());
+    assert!(on.contains(">HTTPS-Only</span>"));
+    assert!(on.contains(">Cookies de terceiros bloqueados</span>"));
+    assert!(on.contains(">Referer reduzido</span>"));
+    let off_start = render(Page::Start, &off);
+    assert!(!off_start.contains(">HTTPS-Only</span>"));
+    assert!(!off_start.contains(">Cookies de terceiros bloqueados</span>"));
+    assert!(!off_start.contains(">Referer reduzido</span>"));
 }
 
 #[test]

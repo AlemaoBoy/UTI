@@ -69,6 +69,12 @@ pub struct PrivacySettings {
     pub disable_webrtc: bool,
     /// Nega permissões de dispositivo (câmera, microfone, etc.).
     pub deny_device_permissions: bool,
+    /// HTTPS-Only: o proxy redireciona HTTP puro (porta 80) para HTTPS.
+    pub https_only: bool,
+    /// Bloqueia cookies de terceiros no WebView2.
+    pub block_third_party_cookies: bool,
+    /// Corta o Referer para a origem nas requisições do WebView2.
+    pub trim_referrer: bool,
 }
 
 impl Default for PrivacySettings {
@@ -77,6 +83,9 @@ impl Default for PrivacySettings {
             disable_quic: true,
             disable_webrtc: true,
             deny_device_permissions: true,
+            https_only: true,
+            block_third_party_cookies: true,
+            trim_referrer: true,
         }
     }
 }

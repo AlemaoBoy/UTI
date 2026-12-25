@@ -29,6 +29,7 @@ pub enum Page {
     Downloads,
     Permissions,
     Adblock,
+    Settings,
     Error,
     NotFound,
 }
@@ -36,7 +37,7 @@ pub enum Page {
 impl Page {
     /// All real pages (excludes [`Page::NotFound`] and [`Page::Error`]), in
     /// navigation bar order.
-    pub const NAV: [Page; 9] = [
+    pub const NAV: [Page; 10] = [
         Page::Start,
         Page::Tor,
         Page::Leak,
@@ -44,6 +45,7 @@ impl Page {
         Page::Downloads,
         Page::Permissions,
         Page::Adblock,
+        Page::Settings,
         Page::Version,
         Page::Licenses,
     ];
@@ -60,6 +62,7 @@ impl Page {
             Page::Downloads => "downloads",
             Page::Permissions => "permissoes",
             Page::Adblock => "adblock",
+            Page::Settings => "configuracoes",
             Page::Error => "error",
             Page::NotFound => "notfound",
         }
@@ -77,6 +80,7 @@ impl Page {
             "downloads" => Some(Page::Downloads),
             "permissoes" => Some(Page::Permissions),
             "adblock" => Some(Page::Adblock),
+            "configuracoes" | "settings" | "config" => Some(Page::Settings),
             "error" => Some(Page::Error),
             _ => None,
         }
@@ -191,6 +195,9 @@ pub struct Data {
     pub disable_quic: bool,
     pub disable_webrtc: bool,
     pub deny_device_permissions: bool,
+    pub https_only: bool,
+    pub block_third_party_cookies: bool,
+    pub trim_referrer: bool,
     pub history: Vec<HistoryRow>,
     pub downloads: Vec<DownloadRow>,
     pub permissions: Vec<PermissionRow>,
@@ -215,6 +222,9 @@ impl Default for Data {
             disable_quic: true,
             disable_webrtc: true,
             deny_device_permissions: true,
+            https_only: true,
+            block_third_party_cookies: true,
+            trim_referrer: true,
             history: Vec::new(),
             downloads: Vec::new(),
             permissions: Vec::new(),
@@ -360,6 +370,7 @@ pub fn page_url(page: Page) -> &'static str {
         Page::Downloads => "oni://downloads",
         Page::Permissions => "oni://permissoes",
         Page::Adblock => "oni://adblock",
+        Page::Settings => "oni://configuracoes",
         Page::Error => "oni://error",
         Page::NotFound => "oni://notfound",
     }
@@ -400,6 +411,7 @@ pub fn parse_internal_input(input: &str) -> Option<String> {
         "downloads" => Page::Downloads,
         "permissoes" | "permissions" => Page::Permissions,
         "adblock" => Page::Adblock,
+        "configuracoes" | "settings" | "config" => Page::Settings,
         "start" | "newtab" | "home" | "blank" => Page::Start,
         _ => return None,
     };

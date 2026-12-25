@@ -604,6 +604,16 @@ const SCRIPT: &str = r#"
     })(sourceBoxes[s]);
   }
 
+  var privacyBoxes = document.querySelectorAll("[data-privacy-action]");
+  for (var p = 0; p < privacyBoxes.length; p++) {
+    (function (box) {
+      box.addEventListener("change", function () {
+        var action = box.getAttribute("data-privacy-action") || "";
+        if (action) send({type: "internal", action: action, enabled: !!box.checked});
+      });
+    })(privacyBoxes[p]);
+  }
+
   var times = document.querySelectorAll("time[data-ms]");
   for (var j = 0; j < times.length; j++) {
     var el = times[j];
@@ -774,6 +784,7 @@ fn nav_label(page: Page) -> &'static str {
         Page::Downloads => "Downloads",
         Page::Permissions => "Permissões",
         Page::Adblock => "Adblock",
+        Page::Settings => "Configurações",
         Page::Error => "Erro",
         Page::Version => "Versão",
         Page::Licenses => "Licenças",
@@ -792,6 +803,7 @@ fn page_title(page: Page) -> &'static str {
         Page::Downloads => "Downloads",
         Page::Permissions => "Permissões",
         Page::Adblock => "Adblock",
+        Page::Settings => "Configurações",
         Page::Error => "Erro de navegação",
         Page::NotFound => "Página não encontrada",
     }
@@ -808,6 +820,7 @@ fn render_page(page: Page, error: &ErrorInfo, data: &Data) -> String {
         Page::Downloads => render_downloads(data),
         Page::Permissions => render_permissions(data),
         Page::Adblock => render_adblock(data),
+        Page::Settings => render_settings(data),
         Page::Error => render_error(error),
         Page::NotFound => render_not_found(),
     };
@@ -880,12 +893,26 @@ fn render_start(data: &Data) -> String {
     if data.deny_device_permissions {
         out.push_str("<span class=\"chip chip-ok\">Permissões de dispositivo negadas</span>\n");
     }
+    if data.https_only {
+        out.push_str("<span class=\"chip chip-ok\">HTTPS-Only</span>\n");
+    }
+    if data.block_third_party_cookies {
+        out.push_str("<span class=\"chip chip-ok\">Cookies de terceiros bloqueados</span>\n");
+    }
+    if data.trim_referrer {
+        out.push_str("<span class=\"chip chip-ok\">Referer reduzido</span>\n");
+    }
     out.push_str("</div>\n");
     out.push_str("</section>\n");
 
     out.push_str("<h2 class=\"section-title\">Atalhos</h2>\n");
     out.push_str("<div class=\"grid\">\n");
-    const SHORTCUTS: [(Page, &str, &str); 7] = [
+    const SHORTCUTS: [(Page, &str, &str); 8] = [
+        (
+            Page::Settings,
+            "Configurações",
+            "Anti-rastreamento, HTTPS-Only, cookies e referer.",
+        ),
         (
             Page::History,
             "Histórico",
@@ -1481,6 +1508,97 @@ fn render_adblock(data: &Data) -> String {
         }
         out.push_str("</ul>\n</div>\n");
     }
+    out
+}
+
+fn render_settings(data: &Data) -> String {
+    fn row(
+        id: &str,
+        action: &str,
+        title: &str,
+        desc: &str,
+        checked: bool,
+        note: Option<&str>,
+    ) -> String {
+        let checked = if checked { " checked" } else { "" };
+        let note = match note {
+            Some(note) => format!(" <span class=\"muted\">({note})</span>"),
+            None => String::new(),
+        };
+        format!(
+            "<li>\n<label class=\"check\" for=\"{id}\"><input type=\"checkbox\" id=\"{id}\" data-privacy-action=\"{action}\"{checked}><span class=\"item-title\">{title}</span></label>\n<span class=\"item-meta\">{desc}{note}</span>\n</li>\n",
+            id = escape(id),
+            action = escape(action),
+            title = escape(title),
+            desc = escape(desc),
+            note = note,
+            checked = checked
+        )
+    }
+
+    let mut out = String::new();
+    out.push_str("<h1>Configurações</h1>\n");
+    out.push_str("<p class=\"lead\">Proteções aplicadas pelo oni neste navegador. Alterações valem na hora quando possível e ficam gravadas em <code>config.json</code>.</p>\n");
+
+    out.push_str("<div class=\"card\">\n<h2>Anti-rastreamento</h2>\n<ul class=\"list\">\n");
+    out.push_str(&row(
+        "https-only",
+        "setHttpsOnly",
+        "HTTPS-Only",
+        "O proxy redireciona pedidos HTTP puro (porta 80) para HTTPS.",
+        data.https_only,
+        None,
+    ));
+    out.push_str(&row(
+        "block-third-party-cookies",
+        "setBlockThirdPartyCookies",
+        "Bloquear cookies de terceiros",
+        "Cookies só são aceitos no domínio que está sendo visitado.",
+        data.block_third_party_cookies,
+        Some("aplica ao reiniciar"),
+    ));
+    out.push_str(&row(
+        "trim-referrer",
+        "setTrimReferrer",
+        "Reduzir Referer",
+        "Envia apenas a origem (esquema + host) no cabeçalho Referer.",
+        data.trim_referrer,
+        None,
+    ));
+    out.push_str("</ul>\n</div>\n");
+
+    out.push_str("<div class=\"card\">\n<h2>Rede e dispositivos</h2>\n<ul class=\"list\">\n");
+    out.push_str(&row(
+        "disable-quic",
+        "setDisableQuic",
+        "Desabilitar QUIC/HTTP3",
+        "Mantém o tráfego no proxy SOCKS/TCP, sem UDP direto.",
+        data.disable_quic,
+        Some("aplica ao reiniciar"),
+    ));
+    out.push_str(&row(
+        "disable-webrtc",
+        "setDisableWebrtc",
+        "Desabilitar WebRTC",
+        "Impede envio de UDP fora do proxy e vazamento de IP local.",
+        data.disable_webrtc,
+        Some("aplica ao reiniciar"),
+    ));
+    out.push_str(&row(
+        "deny-device-permissions",
+        "setDenyDevicePermissions",
+        "Negar permissões de dispositivo",
+        "Câmera, microfone e localização são negados por padrão.",
+        data.deny_device_permissions,
+        Some("aplica ao reiniciar"),
+    ));
+    out.push_str("</ul>\n</div>\n");
+
+    out.push_str("<p class=\"small muted\">Listas de bloqueio em ");
+    out.push_str(&internal_link(Page::Adblock, "Adblock", ""));
+    out.push_str(" · diagnóstico em ");
+    out.push_str(&internal_link(Page::Leak, "Diagnóstico", ""));
+    out.push_str(".</p>\n");
     out
 }
 

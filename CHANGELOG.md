@@ -4,6 +4,48 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.6] — 2026-12-25 — Configurações + anti-tracking base
+
+### Adicionado
+- **Página `oni://configuracoes`** (`oni-about`): página de configurações real
+  com seis toggles de privacidade — HTTPS-Only, bloquear cookies de terceiros,
+  reduzir `Referer` à origem, desligar QUIC, desligar WebRTC e negar permissões
+  de dispositivo; aliases `about:configuracoes`, `about:settings`,
+  `about:config`; atalho na página inicial (agora 8 atalhos) e chips de
+  proteção ativa (`HTTPS-Only`, `Cookies de terceiros bloqueados`,
+  `Referer reduzido`). HTTPS-Only e `Referer` aplicam na hora; os demais
+  pedem reinício/novas abas.
+- **Configuração** (`oni-config`): `https_only`, `block_third_party_cookies` e
+  `trim_referrer` em `PrivacySettings` (padrão `true`, schema 1, arquivos
+  antigos recebem os defaults sem `.bak`).
+- **HTTPS-Only no proxy local** (`oni-netd`): HTTP em texto claro na porta 80
+  recebe `301 Moved Permanently` com `Location: https://…` antes de qualquer
+  upstream, sem afetar TLS nem `.onion`; estado em `Shared.https_only` com
+  `NetdBuilder::https_only` e toggle em runtime
+  (`NetdHandle::set_https_only`/`https_only`).
+- **Anti-tracking no app** (`v2`): hook COM `WebResourceRequested` reduz o
+  cabeçalho `Referer` à origem (`esquema://host[:porta]/`) com toggle em
+  runtime; `--test-third-party-cookie-phaseout` nos argumentos do WebView2
+  quando cookies de terceiros estão bloqueados; negação de permissões por
+  flag atômica em runtime; DNS remoto pelo proxy SOCKS5 mantido (sem resolução
+  local, `--dns-prefetch-disable`), QUIC/WebRTC desligados por argumentos.
+- **Ações internas**: `setHttpsOnly`, `setBlockThirdPartyCookies`,
+  `setTrimReferrer`, `setDisableQuic`, `setDisableWebrtc`,
+  `setDenyDevicePermissions` (exigem `enabled` booleano estrito; persistem em
+  `config.json` e atualizam o estado de runtime).
+- **`--smoke` estendido** (fases 57–65): abre `oni://configuracoes`, confere os
+  seis checkboxes marcados, desliga HTTPS-Only e `Referer` via IPC e valida
+  config + `oni-netd` + flag + DOM, religa, confere persistência em
+  `config.json` e restauração no DOM após recarregar.
+
+### Alterado
+- `v2/Cargo.toml` 2.6.0.
+- `crates/oni-about`: `Page::Settings`, navegação com 10 páginas, equivalência
+  `http://oni.configuracoes` e testes de invariantes atualizados.
+- `crates/oni-netd`: `Shared::new(route_clearnet_via_tor, https_only)`,
+  `tests/https_only.rs` cobrindo redirect, porta não-80, `.onion`, TLS e
+  toggle em runtime.
+
 ## [v2.5] — 2026-12-25 — Adblock de rede
 
 ### Adicionado

@@ -62,6 +62,8 @@ pub struct NetdBuilder {
     pub data_dir: PathBuf,
     /// Encaminhar clearnet pelo Tor quando o motor estiver pronto (fail-closed).
     pub route_clearnet_via_tor: bool,
+    /// HTTPS-Only: redireciona HTTP puro (porta 80) para HTTPS no proxy.
+    pub https_only: bool,
     /// Observador de eventos de estado.
     pub on_event: Option<EventCallback>,
     pub handshake_timeout: Duration,
@@ -83,6 +85,7 @@ impl NetdBuilder {
         Self {
             data_dir: data_dir.into(),
             route_clearnet_via_tor: false,
+            https_only: false,
             on_event: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             direct_timeout: DEFAULT_DIRECT_TIMEOUT,
@@ -97,6 +100,11 @@ impl NetdBuilder {
 
     pub fn route_clearnet_via_tor(mut self, enabled: bool) -> Self {
         self.route_clearnet_via_tor = enabled;
+        self
+    }
+
+    pub fn https_only(mut self, enabled: bool) -> Self {
+        self.https_only = enabled;
         self
     }
 
@@ -220,6 +228,22 @@ impl NetdHandle {
             .send(Msg::Command(Command::SetRouteClearnetViaTor(enabled)));
     }
 
+    /// HTTPS-Only ativo (redireciona HTTP puro da porta 80 para HTTPS).
+    pub fn https_only(&self) -> bool {
+        self.shared
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .https_only
+    }
+
+    /// Liga/desliga o HTTPS-Only em tempo de execução (o proxy lê a cada conexão).
+    pub fn set_https_only(&self, enabled: bool) {
+        self.shared
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .https_only = enabled;
+    }
+
     // ---- adblock ----
 
     pub fn adblock_enabled(&self) -> bool {
@@ -321,7 +345,10 @@ impl Netd {
             builder.adblock_enabled,
             &builder.adblock_allowlist,
         )));
-        let shared = Arc::new(RwLock::new(Shared::new(builder.route_clearnet_via_tor)));
+        let shared = Arc::new(RwLock::new(Shared::new(
+            builder.route_clearnet_via_tor,
+            builder.https_only,
+        )));
         let proxy_ctx = ProxyContext {
             shared: shared.clone(),
             handshake_timeout: builder.handshake_timeout,

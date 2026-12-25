@@ -169,6 +169,12 @@ pub enum InternalRequest {
     },
     AdblockUpdate,
     AdblockReset,
+    SetDisableQuic(bool),
+    SetDisableWebrtc(bool),
+    SetDenyDevicePermissions(bool),
+    SetHttpsOnly(bool),
+    SetBlockThirdPartyCookies(bool),
+    SetTrimReferrer(bool),
 }
 
 /// Parse de mensagens `type: "internal"` emitidas pelas páginas do `oni-about`.
@@ -232,6 +238,24 @@ pub fn parse_internal_request(body: &str) -> Option<InternalRequest> {
         }
         "adblockUpdate" => Some(InternalRequest::AdblockUpdate),
         "adblockReset" => Some(InternalRequest::AdblockReset),
+        "setDisableQuic" => Some(InternalRequest::SetDisableQuic(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "setDisableWebrtc" => Some(InternalRequest::SetDisableWebrtc(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "setDenyDevicePermissions" => Some(InternalRequest::SetDenyDevicePermissions(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "setHttpsOnly" => Some(InternalRequest::SetHttpsOnly(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "setBlockThirdPartyCookies" => Some(InternalRequest::SetBlockThirdPartyCookies(
+            value.get("enabled")?.as_bool()?,
+        )),
+        "setTrimReferrer" => Some(InternalRequest::SetTrimReferrer(
+            value.get("enabled")?.as_bool()?,
+        )),
         _ => None,
     }
 }
@@ -621,6 +645,40 @@ mod tests {
             parse_internal_request(r#"{"type":"internal","action":"adblockReset"}"#),
             Some(InternalRequest::AdblockReset)
         );
+        for (action, expected) in [
+            ("setDisableQuic", InternalRequest::SetDisableQuic(false)),
+            ("setDisableWebrtc", InternalRequest::SetDisableWebrtc(false)),
+            (
+                "setDenyDevicePermissions",
+                InternalRequest::SetDenyDevicePermissions(false),
+            ),
+            ("setHttpsOnly", InternalRequest::SetHttpsOnly(false)),
+            (
+                "setBlockThirdPartyCookies",
+                InternalRequest::SetBlockThirdPartyCookies(false),
+            ),
+            ("setTrimReferrer", InternalRequest::SetTrimReferrer(false)),
+        ] {
+            let msg = format!(r#"{{"type":"internal","action":"{action}","enabled":false}}"#);
+            assert_eq!(parse_internal_request(&msg), Some(expected));
+        }
+        for (action, expected) in [
+            ("setDisableQuic", InternalRequest::SetDisableQuic(true)),
+            ("setDisableWebrtc", InternalRequest::SetDisableWebrtc(true)),
+            (
+                "setDenyDevicePermissions",
+                InternalRequest::SetDenyDevicePermissions(true),
+            ),
+            ("setHttpsOnly", InternalRequest::SetHttpsOnly(true)),
+            (
+                "setBlockThirdPartyCookies",
+                InternalRequest::SetBlockThirdPartyCookies(true),
+            ),
+            ("setTrimReferrer", InternalRequest::SetTrimReferrer(true)),
+        ] {
+            let msg = format!(r#"{{"type":"internal","action":"{action}","enabled":true}}"#);
+            assert_eq!(parse_internal_request(&msg), Some(expected));
+        }
     }
 
     #[test]
@@ -686,6 +744,33 @@ mod tests {
             ),
             None
         );
+        for action in [
+            "setDisableQuic",
+            "setDisableWebrtc",
+            "setDenyDevicePermissions",
+            "setHttpsOnly",
+            "setBlockThirdPartyCookies",
+            "setTrimReferrer",
+        ] {
+            assert_eq!(
+                parse_internal_request(&format!(
+                    r#"{{"type":"internal","action":"{action}"}}"#
+                )),
+                None
+            );
+            assert_eq!(
+                parse_internal_request(&format!(
+                    r#"{{"type":"internal","action":"{action}","enabled":"yes"}}"#
+                )),
+                None
+            );
+            assert_eq!(
+                parse_internal_request(&format!(
+                    r#"{{"type":"internal","action":"{action}","enabled":1}}"#
+                )),
+                None
+            );
+        }
         assert_eq!(
             parse_internal_request(r#"{"type":"internal","action":"adblockToggle"}"#),
             None
