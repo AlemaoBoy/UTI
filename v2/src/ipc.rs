@@ -103,6 +103,9 @@ pub enum AiRequest {
     /// Confirmação explícita do aviso de envio de contexto `.onion`.
     ConfirmOnion,
     CancelOnion,
+    /// Confirmação explícita de uma ferramenta nativa sensível (v2.8).
+    ConfirmTool,
+    RejectTool,
     Cancel,
     ClearHistory,
     ClosePanel,
@@ -178,6 +181,8 @@ pub fn parse_ai_request(body: &str) -> Option<AiRequest> {
         }
         "confirmOnion" => Some(AiRequest::ConfirmOnion),
         "cancelOnion" => Some(AiRequest::CancelOnion),
+        "confirmTool" => Some(AiRequest::ConfirmTool),
+        "rejectTool" => Some(AiRequest::RejectTool),
         "cancel" => Some(AiRequest::Cancel),
         "clearHistory" => Some(AiRequest::ClearHistory),
         "closePanel" => Some(AiRequest::ClosePanel),
@@ -656,6 +661,14 @@ pub struct AiOnionWarningView {
     pub with_context: bool,
 }
 
+/// Ferramenta nativa aguardando confirmação explícita do usuário (v2.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiToolPromptView {
+    pub name: String,
+    pub summary: String,
+    pub detail: String,
+}
+
 /// Estado completo entregue ao painel de IA (sem segredos).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiStateView {
@@ -668,6 +681,7 @@ pub struct AiStateView {
     pub error: String,
     pub store_warning: String,
     pub onion_warning: Option<AiOnionWarningView>,
+    pub tool_prompt: Option<AiToolPromptView>,
     pub messages: Vec<AiMessageView>,
     pub streaming: String,
 }
@@ -708,6 +722,14 @@ impl AiStateView {
             Some(warning) => json!({ "url": warning.url, "withContext": warning.with_context }),
             None => Value::Null,
         };
+        let tool_prompt = match &self.tool_prompt {
+            Some(prompt) => json!({
+                "name": prompt.name,
+                "summary": prompt.summary,
+                "detail": prompt.detail,
+            }),
+            None => Value::Null,
+        };
         json!({
             "providers": providers,
             "provider": self.provider,
@@ -718,6 +740,7 @@ impl AiStateView {
             "error": self.error,
             "storeWarning": self.store_warning,
             "onionWarning": onion,
+            "toolPrompt": tool_prompt,
             "messages": messages,
             "streaming": self.streaming,
         })
@@ -1320,6 +1343,14 @@ mod tests {
             Some(AiRequest::CancelOnion)
         );
         assert_eq!(
+            parse_ai_request(r#"{"type":"ai","action":"confirmTool"}"#),
+            Some(AiRequest::ConfirmTool)
+        );
+        assert_eq!(
+            parse_ai_request(r#"{"type":"ai","action":"rejectTool"}"#),
+            Some(AiRequest::RejectTool)
+        );
+        assert_eq!(
             parse_ai_request(r#"{"type":"ai","action":"closePanel"}"#),
             Some(AiRequest::ClosePanel)
         );
@@ -1410,6 +1441,11 @@ mod tests {
                 url: "http://abc.onion/\"x".into(),
                 with_context: true,
             }),
+            tool_prompt: Some(AiToolPromptView {
+                name: "click".into(),
+                summary: "Clicar em #go".into(),
+                detail: "{\"selector\":\"#go\"}".into(),
+            }),
             messages: vec![AiMessageView {
                 role: "user".into(),
                 content: "a\u{2028}</script>".into(),
@@ -1424,6 +1460,8 @@ mod tests {
         assert!(!script.contains("</script>"));
         assert!(script.contains("\"onionWarning\":{"));
         assert!(script.contains("\"withContext\":true"));
+        assert!(script.contains("\"toolPrompt\":{"));
+        assert!(script.contains("\"name\":\"click\""));
         assert!(script.contains("\"streaming\":\"parcial\""));
 
         let delta = ai_delta_script("linha </script>\u{2029}");

@@ -4,6 +4,73 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 Cada versão entregue na branch `v2` recebe commit e tag anotada `vX.Y`
 (ver `docs/versoes.md`). A v1 está congelada na tag `v1.0.0`.
 
+## [v2.8] — 2026-12-25 — IA nativa — contexto e ações
+
+### Adicionado
+- **Contexto multimodal com screenshot** (`v2/src/screenshot.rs`, `app.rs`):
+  captura da viewport da aba ativa via WebView2 `CapturePreview` (PNG),
+  validação da assinatura PNG e codificação base64 anexada como `InlineImage`
+  (`image_url` `data:image/png;base64,...`) quando o modelo ativo tem visão
+  (`gpt-4.1`, Claude etc.); captura assíncrona por token e fallback para envio
+  sem imagem quando a captura falha.
+- **Tool calling nativo com as 7 ferramentas do `oni-ai`** (`browser_tools`):
+  `navigate`, `open_tab`, `read_page`, `scroll`, `fill`, `click` e
+  `screenshot`, com laço de até 8 rodadas por mensagem (`ChatRequest.tools`,
+  `StreamEvent::ToolCall`, `Message::assistant_with_tool_calls` e
+  `Message::tool_result`), fila sequencial de chamadas, resultado real da
+  ferramenta devolvido ao modelo (limite de 20 000 caracteres por resultado) e
+  histórico final persistido cifrado no cofre. `AI_SYSTEM_PROMPT` passa a
+  descrever as ferramentas e a exigir resultado real antes de afirmar execução.
+- **Confirmação explícita de ações sensíveis**: política `requires_confirmation`
+  (`fill` e `click` sempre; `navigate`/`open_tab` para `.onion`, esquemas não
+  http(s) ou URL inválida; ferramenta desconhecida falha fechado;
+  `read_page`/`scroll`/`screenshot` nunca), `AiRequest::{ConfirmTool, RejectTool}`,
+  `AiToolPromptView { name, summary, detail }` em `AiStateView.tool_prompt`
+  (`toolPrompt`), heurística `is_sensitive_selector` destacando campos de
+  senha/pagamento/identidade, banner de confirmação no painel com
+  "Executar ação" e "Rejeitar"; a rejeição devolve resultado de ferramenta
+  "Ação rejeitada pelo usuário; nada foi executado." e o laço continua.
+- **Injeção nativa de mouse/teclado Win32** (`v2/src/win_input.rs`):
+  `SendInput` para clique, seleção total (`Ctrl+A`), digitação Unicode
+  (`KEYEVENTF_UNICODE` em blocos de 64 unidades UTF-16) e foco da janela;
+  `css_to_screen` converte o centro do elemento (obtido por
+  `getBoundingClientRect` em px CSS, após `scrollIntoView`) para pixels
+  físicos da tela aplicando offset do chrome, zoom da aba e escala do monitor;
+  `fill`/`click` localizam o seletor por JS e injetam entrada confiável
+  (`isTrusted: true`).
+- **Ferramentas nativas**: `read_page` lê URL, título e texto limpo da aba
+  ativa; `scroll` rola a viewport em alturas de viewport (1–10); `navigate`/
+  `open_tab` respeitam `is_navigation_allowed` e o fluxo Tor/`.onion` existente;
+  `screenshot` captura a viewport em PNG base64; `fill` preenche via input
+  nativo; `click` clica via input nativo.
+- **Spike de download de vídeo** (`v2/src/video.rs` + hook CDP
+  `Network.responseReceived` em `build_tab`): classifica MIME `video/mp4`,
+  `video/webm` e HLS (`application/vnd.apple.mpegurl`,
+  `application/x-mpegurl`) e registra candidatos como logs de rede da aba
+  ("Vídeo (mp4/webm/hls): URL"). O download/mux completo de HLS e a UI de
+  download de vídeo ficam documentados como adiados para o motor Gecko (v3).
+- **`--smoke` estendido** (fase 73 multimodal + fases 81–85 offline contra o
+  servidor SSE falso): verifica `image_url` com PNG base64 no contexto de
+  modelo com visão, `tools` com as 7 ferramentas no pedido, `read_page` sem
+  confirmação devolvendo texto da página, prompt de confirmação de `click`
+  visível em `window.__oniAi.getState().toolPrompt`, `RejectTool` chegando ao
+  modelo como rejeição, novo prompt para `navigate` não-http(s), `ConfirmTool`
+  com bloqueio de política (`ftp://`), resposta final "Ferramentas ok" e aba
+  ativa inalterada.
+
+### Alterado
+- `v2/Cargo.toml` 2.8.0; dependências `base64`, `webview2-com`,
+  `windows-core` e `windows` (Win32 GDI/COM/Input/WindowsAndMessaging).
+- `v2/src/main.rs`: módulos `screenshot`, `video` e `win_input`.
+- `v2/src/ipc.rs`: `AiRequest::{ConfirmTool, RejectTool}`, `AiToolPromptView`,
+  `AiStateView.tool_prompt` (`toolPrompt`).
+- `v2/src/app.rs`: laço de tool calling, execução das ferramentas, prompt de
+  confirmação, captura para contexto multimodal, hook CDP de vídeo e foco de
+  janela para input nativo; `AI_SYSTEM_PROMPT` atualizado para ferramentas.
+- `v2/ui/ai.html`: banner de confirmação de ferramenta (somente
+  `createElement`/`textContent`, CSP inalterada), ações `confirmTool` e
+  `rejectTool`, `toolPrompt` no estado e em `__oniAi.getState()`.
+
 ## [v2.7] — 2026-12-25 — IA nativa — núcleo
 
 ### Adicionado

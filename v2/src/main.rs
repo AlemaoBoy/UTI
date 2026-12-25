@@ -10,6 +10,9 @@ mod ai;
 mod app;
 mod ipc;
 mod permissions;
+mod screenshot;
+mod video;
+mod win_input;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

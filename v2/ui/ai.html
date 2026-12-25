@@ -193,10 +193,27 @@
     background: var(--warn-soft);
     color: #fde68a;
   }
-  .banner.warn .banner-actions {
+  .banner.warn .banner-actions,
+  .banner.tool .banner-actions {
     display: flex;
     gap: 8px;
     margin-top: 8px;
+  }
+  .banner.tool {
+    border: 1px solid #5b8def;
+    background: rgba(59, 130, 246, 0.16);
+    color: #dbeafe;
+  }
+  .banner.tool .tool-name {
+    font-weight: 600;
+    margin-bottom: 3px;
+  }
+  .banner.tool .tool-detail {
+    margin-top: 5px;
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-size: 11px;
+    color: #bfdbfe;
+    overflow-wrap: anywhere;
   }
   .banner.info {
     border: 1px solid var(--line);
@@ -318,6 +335,15 @@
           <button type="button" id="onionCancel" class="small" data-ai="cancelOnion">Cancelar envio</button>
         </div>
       </div>
+      <div id="toolBox" class="banner tool hidden" role="alertdialog" aria-label="Confirmação de ferramenta da IA">
+        <div id="toolName" class="tool-name"></div>
+        <div id="toolSummary"></div>
+        <div id="toolDetail" class="tool-detail"></div>
+        <div class="banner-actions">
+          <button type="button" id="toolConfirm" class="primary small" data-ai="confirmTool">Executar ação</button>
+          <button type="button" id="toolReject" class="danger small" data-ai="rejectTool">Rejeitar</button>
+        </div>
+      </div>
     </div>
 
     <div class="sec">
@@ -385,6 +411,7 @@
     error: "",
     storeWarning: "",
     onionWarning: null,
+    toolPrompt: null,
     messages: [],
     streaming: ""
   };
@@ -413,6 +440,12 @@
   var onionTextEl = document.getElementById("onionText");
   var onionConfirm = document.getElementById("onionConfirm");
   var onionCancel = document.getElementById("onionCancel");
+  var toolBoxEl = document.getElementById("toolBox");
+  var toolNameEl = document.getElementById("toolName");
+  var toolSummaryEl = document.getElementById("toolSummary");
+  var toolDetailEl = document.getElementById("toolDetail");
+  var toolConfirm = document.getElementById("toolConfirm");
+  var toolReject = document.getElementById("toolReject");
 
   var providersSig = "";
   var messagesSig = "";
@@ -575,6 +608,22 @@
       onionBoxEl.classList.add("hidden");
       onionTextEl.textContent = "";
     }
+
+    var tp = state.toolPrompt;
+    if (tp && typeof tp === "object") {
+      toolBoxEl.classList.remove("hidden");
+      toolNameEl.textContent = "A IA quer executar a ferramenta \u201c" + textOf(tp.name) + "\u201d";
+      toolSummaryEl.textContent = textOf(tp.summary) || "Revise os detalhes antes de confirmar.";
+      toolDetailEl.textContent = textOf(tp.detail);
+      toolDetailEl.classList.toggle("hidden", !textOf(tp.detail));
+      toolConfirm.disabled = !state.busy;
+      toolReject.disabled = !state.busy;
+    } else {
+      toolBoxEl.classList.add("hidden");
+      toolNameEl.textContent = "";
+      toolSummaryEl.textContent = "";
+      toolDetailEl.textContent = "";
+    }
   }
 
   function renderControls() {
@@ -610,6 +659,7 @@
     state.error = textOf(next.error);
     state.storeWarning = textOf(next.storeWarning);
     state.onionWarning = next.onionWarning && typeof next.onionWarning === "object" ? next.onionWarning : null;
+    state.toolPrompt = next.toolPrompt && typeof next.toolPrompt === "object" ? next.toolPrompt : null;
     state.messages = Array.isArray(next.messages) ? next.messages : [];
     state.streaming = textOf(next.streaming);
 
@@ -641,8 +691,10 @@
 
   function onDone(data) {
     state.busy = false;
+    state.toolPrompt = null;
     state.streaming = "";
     streamingEl = null;
+    renderBanners();
     state.status = data && data.finishReason ? "Resposta concluída (" + String(data.finishReason) + ")." : "Resposta concluída.";
     renderMessages();
     renderControls();
@@ -654,6 +706,7 @@
     state.busy = false;
     state.error = message;
     state.status = "Erro no envio.";
+    state.toolPrompt = null;
     state.streaming = "";
     streamingEl = null;
     renderBanners();
@@ -742,6 +795,17 @@
   });
   onionCancel.addEventListener("click", function () {
     ai("cancelOnion");
+  });
+  toolConfirm.addEventListener("click", function () {
+    state.error = "";
+    state.toolPrompt = null;
+    renderBanners();
+    ai("confirmTool");
+  });
+  toolReject.addEventListener("click", function () {
+    state.toolPrompt = null;
+    renderBanners();
+    ai("rejectTool");
   });
 
   window.__oniAi = {

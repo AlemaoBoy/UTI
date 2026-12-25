@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopProxy;
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
 use tao::window::Window;
 use url::Url;
 use wry::http::Request;
@@ -30,8 +32,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 #[cfg(windows)]
 use webview2_com::{
-    take_pwstr, NavigationCompletedEventHandler, PermissionRequestedEventHandler,
-    WebResourceRequestedEventHandler, WebResourceResponseReceivedEventHandler,
+    take_pwstr, DevToolsProtocolEventReceivedEventHandler, NavigationCompletedEventHandler,
+    PermissionRequestedEventHandler, WebResourceRequestedEventHandler,
+    WebResourceResponseReceivedEventHandler,
 };
 #[cfg(windows)]
 use windows_core::{Interface, BOOL, PCWSTR, PWSTR};
@@ -41,8 +44,9 @@ use oni_about::{
     DownloadRow, HistoryRow, PermissionRow, TorStateView,
 };
 use oni_ai::{
-    build_user_message, create_provider, is_onion_url as ai_is_onion_url, ChatRequest, LogEntry,
-    LogLevel, Message, PageContext, ProviderConfig, ProviderKind, StreamEvent,
+    browser_tools, build_user_message, create_provider, is_onion_url as ai_is_onion_url,
+    is_sensitive_selector, requires_confirmation, ChatRequest, LogEntry, LogLevel, Message,
+    PageContext, ProviderConfig, ProviderKind, StreamEvent, ToolCall, MAX_CONTEXT_TEXT_CHARS,
 };
 use oni_config::{ConfigStore, Settings};
 use oni_netd::{ListsUpdateReport, Netd, NetdBuilder, NetdEvent, NetdHandle, TorState};
@@ -50,10 +54,11 @@ use oni_policy::{is_navigation_allowed, is_onion_v3_host, normalize_input, NavDe
 use oni_store::HistoryStore;
 
 use crate::ai::{AiMessage as StoredAiMessage, AiStore};
+use crate::{screenshot, win_input};
 use crate::ipc::{
     self, ai_delta_script, ai_done_script, ai_error_script, ai_state_script, parse_ai_request,
     parse_console_log, set_ai_open_script, AiMessageView, AiModelView, AiOnionWarningView,
-    AiProviderView, AiRequest, AiStateView, ChromeRequest, ContentAction,
+    AiProviderView, AiRequest, AiStateView, AiToolPromptView, ChromeRequest, ContentAction,
     DialogRequest, InternalRequest, TabView, TorView, MAX_AI_IPC_BYTES, MAX_CHROME_IPC_BYTES,
     MAX_CONTENT_IPC_BYTES, MAX_DIALOG_IPC_BYTES,
 };
@@ -77,14 +82,97 @@ const MAX_TAB_LOGS: usize = 200;
 const MAX_AI_HISTORY_MESSAGES: usize = 40;
 /// Teto de caracteres de uma mensagem de erro de streaming exibida no painel.
 const MAX_AI_ERROR_DISPLAY_CHARS: usize = 4000;
+/// Máximo de rodadas de tool calling numa mesma mensagem do usuário.
+const MAX_AI_TOOL_ROUNDS: u32 = 8;
+/// Teto de caracteres de um resultado de ferramenta devolvido ao modelo.
+const MAX_AI_TOOL_RESULT_CHARS: usize = 20_000;
+/// Teto de caracteres exibidos num prompt de confirmação de ferramenta.
+const MAX_AI_TOOL_DETAIL_CHARS: usize = 600;
 /// Instrução de sistema enviada ao provedor de IA.
 const AI_SYSTEM_PROMPT: &str = "Você é o assistente de IA integrado ao navegador oni. \
 Responda de forma objetiva em português do Brasil. Quando receber o contexto de uma página \
 (URL, título, texto, seleção, logs de rede/console), baseie a resposta apenas nesse contexto \
-e diga quando a informação não estiver nele. Nunca invente dados, nunca peça chaves de API \
-e nunca diga que executou ações no navegador.";
+e diga quando a informação não estiver nele. Você pode usar as ferramentas nativas do \
+navegador (navigate, open_tab, read_page, scroll, fill, click, screenshot) quando o usuário \
+pedir uma ação; ferramentas sensíveis exigem confirmação explícita do usuário e o resultado \
+real chega como mensagem de ferramenta. Só diga que executou uma ação depois de receber o \
+resultado da ferramenta correspondente. Nunca invente dados e nunca peça chaves de API.";
 /// Script avaliado na aba ativa para coletar URL, título, texto visível e seleção.
 const AI_CONTEXT_JS: &str = r#"JSON.stringify({url: String(location.href || ''), title: String(document.title || ''), text: document.body ? String(document.body.innerText || '') : '', selection: String((window.getSelection && window.getSelection()) || '')})"#;
+/// Script da ferramenta `read_page`: título, URL e texto limpo da aba ativa.
+const AI_READ_PAGE_JS: &str = r#"JSON.stringify({url: String(location.href || ''), title: String(document.title || ''), text: document.body ? String(document.body.innerText || '') : ''})"#;
+
+/// Script da ferramenta `fill`/`click`: localiza o seletor, rola até ele e
+/// devolve o centro em pixels CSS da viewport.
+fn ai_tool_rect_js(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"JSON.stringify((function(){{try{{var el=document.querySelector({selector});if(!el)return{{ok:false,error:"elemento nao encontrado"}};el.scrollIntoView({{block:"center",inline:"center"}});var r=el.getBoundingClientRect();return{{ok:true,x:r.left+r.width/2,y:r.top+r.height/2,width:r.width,height:r.height}};}}catch(err){{return{{ok:false,error:String(err&&err.message||err)}};}}}})())"#
+    )
+}
+
+/// Script da ferramenta `scroll`.
+fn ai_tool_scroll_js(direction: &str, amount: u32) -> String {
+    let sign = if direction == "up" { -1 } else { 1 };
+    format!(
+        "(function(){{window.scrollBy(0, {sign} * {amount} * (window.innerHeight || 800)); return true;}})();"
+    )
+}
+
+/// Corta `text` em `max` caracteres, marcando o corte quando ocorre.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Monta o prompt de confirmação exibido no painel antes de uma ferramenta
+/// sensível (`fill`, `click`, navegação para `.onion`/esquema inválido, etc.).
+fn ai_tool_prompt_view(call: &ToolCall, args: &serde_json::Value) -> AiToolPromptView {
+    let arg_str = |key: &str| {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    let summary = match call.name.as_str() {
+        "navigate" => format!("Navegar a aba ativa para {}", clip_chars(arg_str("url"), 160)),
+        "open_tab" => format!("Abrir uma nova aba em {}", clip_chars(arg_str("url"), 160)),
+        "fill" => {
+            let selector = clip_chars(arg_str("selector"), 120);
+            let sensitive = if is_sensitive_selector(arg_str("selector")) {
+                " (campo sensível: senha/pagamento/identidade)"
+            } else {
+                ""
+            };
+            format!(
+                "Preencher o campo {selector}{sensitive} com {} caractere(s)",
+                arg_str("value").chars().count()
+            )
+        }
+        "click" => {
+            let selector = clip_chars(arg_str("selector"), 120);
+            let sensitive = if is_sensitive_selector(arg_str("selector")) {
+                " (elemento sensível)"
+            } else {
+                ""
+            };
+            format!("Clicar no elemento {selector}{sensitive}")
+        }
+        other => format!("Executar a ferramenta {other}"),
+    };
+    let detail = clip_chars(
+        &serde_json::json!({ "name": call.name, "arguments": args }).to_string(),
+        MAX_AI_TOOL_DETAIL_CHARS,
+    );
+    AiToolPromptView {
+        name: call.name.clone(),
+        summary,
+        detail,
+    }
+}
 
 /// Status depois de cancelar o prompt do Tor.
 pub const STATUS_TOR_CANCELLED_ONION: &str = "Acesso .onion cancelado — motor Tor não carregado";
@@ -519,6 +607,54 @@ fn attach_tab_hooks(
         }
         Err(err) => eprintln!("[oni] ICoreWebView2_2 indisponível para log de rede: {err}"),
     }
+
+    // v2.8 spike de vídeo: `Network.responseReceived` via CDP alimenta os
+    // candidatos mp4/webm/HLS nos logs da aba. O download completo de HLS
+    // (mux de segmentos) fica adiado para o motor Gecko (v3).
+    let p_video = proxy.clone();
+    let video_handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+        move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+                return Ok(());
+            }
+            let json = take_pwstr(raw);
+            if let Some(candidate) = crate::video::parse_response_event(&json) {
+                let _ = p_video.send_event(UserEvent::VideoCandidate {
+                    tab_id: id,
+                    url: candidate.url,
+                    kind: candidate.kind.label().to_string(),
+                });
+            }
+            Ok(())
+        },
+    ));
+    let event_name: Vec<u16> = "Network.responseReceived\0".encode_utf16().collect();
+    match unsafe { core.GetDevToolsProtocolEventReceiver(PCWSTR(event_name.as_ptr())) } {
+        Ok(receiver) => {
+            let mut video_token: i64 = 0;
+            if let Err(err) = unsafe {
+                receiver.add_DevToolsProtocolEventReceived(&video_handler, &mut video_token)
+            } {
+                eprintln!("[oni] CDP Network.responseReceived falhou: {err}");
+            }
+            let method: Vec<u16> = "Network.enable\0".encode_utf16().collect();
+            let params: Vec<u16> = "{}\0".encode_utf16().collect();
+            if let Err(err) = unsafe {
+                core.CallDevToolsProtocolMethod(
+                    PCWSTR(method.as_ptr()),
+                    PCWSTR(params.as_ptr()),
+                    None,
+                )
+            } {
+                eprintln!("[oni] CDP Network.enable falhou: {err}");
+            }
+        }
+        Err(err) => eprintln!("[oni] CDP receiver de vídeo indisponível: {err}"),
+    }
 }
 
 /// Instantâneo compartilhado entre o app e o handler do protocolo `oni`
@@ -841,10 +977,30 @@ pub enum UserEvent {
     AiMsg(String),
     /// Pedaço de texto recebido do provedor durante o streaming.
     AiDelta { gen: u64, text: String },
-    /// Fim do streaming (motivo de término opcional).
-    AiDone { gen: u64, finish_reason: Option<String> },
+    /// Fim do streaming: motivo de término e ferramentas pedidas pelo modelo.
+    AiDone {
+        gen: u64,
+        finish_reason: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
     /// Falha do streaming, já com a chave redigida.
     AiError { gen: u64, message: String },
+    /// Captura da viewport para o contexto multimodal (PNG ou erro).
+    AiContextShot {
+        token: u64,
+        result: Result<Vec<u8>, String>,
+    },
+    /// Captura da viewport pedida pela ferramenta `screenshot`.
+    AiToolShot {
+        gen: u64,
+        result: Result<Vec<u8>, String>,
+    },
+    /// Candidato de vídeo detectado via CDP `Network.responseReceived`.
+    VideoCandidate {
+        tab_id: u64,
+        url: String,
+        kind: String,
+    },
     /// Resposta HTTP observada numa aba (log de rede para o contexto da IA).
     NetLog {
         tab_id: u64,
@@ -1198,6 +1354,28 @@ struct PendingOnionSend {
     context: PageContext,
 }
 
+/// Estado do laço de tool calling de uma resposta em andamento.
+struct AiToolLoop {
+    /// Conversa completa enviada ao provedor (system + histórico + usuário +
+    /// mensagens assistant/tool desta rodada).
+    messages: Vec<Message>,
+    /// Rodadas de ferramentas já concluídas nesta resposta.
+    rounds: u32,
+    /// Chamadas pedidas pelo modelo ainda não processadas.
+    queue: VecDeque<ToolCall>,
+    /// Chamada aguardando confirmação explícita do usuário.
+    awaiting_confirm: Option<ToolCall>,
+    /// Chamada assíncrona em execução (eval da página ou captura de tela).
+    executing: Option<ToolCall>,
+}
+
+/// Captura de tela pendente para o contexto multimodal.
+struct AiContextCapture {
+    token: u64,
+    prompt: String,
+    context: PageContext,
+}
+
 /// Erro exibido quando falta chave de API para o provedor ativo.
 const AI_ERR_NO_KEY: &str = "Salve a chave de API do provedor no cofre antes de enviar.";
 
@@ -1302,18 +1480,52 @@ impl SmokeAiMock {
                     let body =
                         String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
                     if let Ok(mut guard) = sink.lock() {
-                        guard.push(body);
+                        guard.push(body.clone());
                     }
-                    let response = concat!(
-                        "HTTP/1.1 200 OK\r\n",
-                        "Content-Type: text/event-stream\r\n",
-                        "Cache-Control: no-cache\r\n",
-                        "Connection: close\r\n",
-                        "\r\n",
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"Ola\"}}]}\n\n",
-                        "data: {\"choices\":[{\"delta\":{\"content\":\" do oni\"}}]}\n\n",
-                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    let sse = |value: serde_json::Value| format!("data: {value}\n\n");
+                    let done_stop = format!(
+                        "{}{}",
+                        sse(serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
                         "data: [DONE]\n\n"
+                    );
+                    let sse_body = if body.contains("tool-test") {
+                        let has_result = body.contains("\"role\":\"tool\"");
+                        if !has_result {
+                            format!(
+                                "{}{}data: [DONE]\n\n",
+                                sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_page","arguments":"{}"}}]}}]})),
+                                sse(serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})),
+                            )
+                        } else if body.contains("call_confirm2") {
+                            format!(
+                                "{}{}{}",
+                                sse(serde_json::json!({"choices":[{"delta":{"content":"Ferramentas"}}]})),
+                                sse(serde_json::json!({"choices":[{"delta":{"content":" ok"}}]})),
+                                done_stop,
+                            )
+                        } else if body.contains("call_confirm") {
+                            format!(
+                                "{}{}data: [DONE]\n\n",
+                                sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_confirm2","type":"function","function":{"name":"navigate","arguments":"{\"url\":\"ftp://blocked.example/\"}"}}]}}]})),
+                                sse(serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})),
+                            )
+                        } else {
+                            format!(
+                                "{}{}data: [DONE]\n\n",
+                                sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_confirm","type":"function","function":{"name":"click","arguments":"{\"selector\":\"#https-only\"}"}}]}}]})),
+                                sse(serde_json::json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})),
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{}{}{}",
+                            sse(serde_json::json!({"choices":[{"delta":{"content":"Ola"}}]})),
+                            sse(serde_json::json!({"choices":[{"delta":{"content":" do oni"}}]})),
+                            done_stop,
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse_body}"
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
@@ -1466,6 +1678,10 @@ pub struct App {
     ai_status: String,
     ai_pending_onion: Option<PendingOnionSend>,
     ai_pending_send: Option<(String, bool)>,
+    ai_tool_loop: Option<AiToolLoop>,
+    ai_tool_prompt: Option<AiToolPromptView>,
+    ai_context_capture: Option<AiContextCapture>,
+    ai_shot_token: u64,
     ai_ready: bool,
     ai_mock: Option<SmokeAiMock>,
     tab_logs: HashMap<u64, VecDeque<LogEntry>>,
@@ -1691,6 +1907,10 @@ impl App {
             ai_status: String::new(),
             ai_pending_onion: None,
             ai_pending_send: None,
+            ai_tool_loop: None,
+            ai_tool_prompt: None,
+            ai_context_capture: None,
+            ai_shot_token: 0,
             ai_ready: false,
             ai_mock,
             tab_logs: HashMap::new(),
@@ -2665,6 +2885,7 @@ impl App {
             error: self.ai_error.clone(),
             store_warning: self.ai_store.warning().unwrap_or("").to_string(),
             onion_warning,
+            tool_prompt: self.ai_tool_prompt.clone(),
             messages,
             streaming: self.ai_stream_text.clone(),
         };
@@ -2826,7 +3047,7 @@ impl App {
                 let Some(pending) = self.ai_pending_onion.take() else {
                     return;
                 };
-                self.start_ai_stream(pending.prompt, Some(pending.context));
+                self.begin_ai_stream_with_context(pending.prompt, pending.context);
             }
             AiRequest::CancelOnion => {
                 if let Some(pending) = self.ai_pending_onion.take() {
@@ -2834,12 +3055,56 @@ impl App {
                 }
                 self.push_ai_state();
             }
-            AiRequest::Cancel => {
+            AiRequest::ConfirmTool => {
                 if !self.ai_busy {
+                    return;
+                }
+                let Some(call) = self
+                    .ai_tool_loop
+                    .as_mut()
+                    .and_then(|lp| lp.awaiting_confirm.take())
+                else {
+                    return;
+                };
+                self.ai_tool_prompt = None;
+                self.ai_status = format!("Executando {}…", call.name);
+                self.push_ai_state();
+                let parsed = call.parsed_arguments();
+                self.dispatch_confirmed_ai_tool(call, parsed);
+            }
+            AiRequest::RejectTool => {
+                if !self.ai_busy {
+                    return;
+                }
+                let Some(call) = self
+                    .ai_tool_loop
+                    .as_mut()
+                    .and_then(|lp| lp.awaiting_confirm.take())
+                else {
+                    return;
+                };
+                self.ai_tool_prompt = None;
+                if let Some(lp) = self.ai_tool_loop.as_mut() {
+                    lp.messages.push(Message::tool_result(
+                        call.id.clone(),
+                        call.name.clone(),
+                        "Ação rejeitada pelo usuário; nada foi executado.",
+                    ));
+                }
+                self.ai_status = format!("Ação {} rejeitada pelo usuário.", call.name);
+                self.push_ai_state();
+                self.advance_ai_tool_queue();
+            }
+            AiRequest::Cancel => {
+                if !self.ai_busy && self.ai_context_capture.is_none() {
                     return;
                 }
                 self.ai_cancel.store(true, Ordering::Relaxed);
                 self.ai_gen = self.ai_gen.wrapping_add(1);
+                self.ai_shot_token = self.ai_shot_token.wrapping_add(1);
+                self.ai_context_capture = None;
+                self.ai_tool_prompt = None;
+                self.ai_tool_loop = None;
                 let partial = self.ai_stream_text.trim().to_string();
                 self.ai_busy = false;
                 self.ai_stream_text.clear();
@@ -2965,55 +3230,58 @@ impl App {
             self.push_ai_state();
             return;
         }
+        self.begin_ai_stream_with_context(prompt, context);
+    }
+
+    /// Modelo ativo aceita imagens (screenshot no contexto multimodal)?
+    fn ai_model_supports_vision(&self) -> bool {
+        let ai = self.config.settings().ai.clone();
+        let kind = Self::ai_provider_kind(&ai.provider);
+        kind.models()
+            .iter()
+            .any(|model| model.id == ai.model && model.vision)
+    }
+
+    /// Envia contexto; se o modelo ativo for multimodal, captura a viewport
+    /// antes e anexa o PNG em base64 (falha na captura segue sem imagem).
+    fn begin_ai_stream_with_context(&mut self, prompt: String, context: PageContext) {
+        if context.screenshot_base64.is_none()
+            && self.ai_model_supports_vision()
+            && self.ai_active_key().is_some()
+        {
+            let token = self.ai_shot_token.wrapping_add(1);
+            self.ai_shot_token = token;
+            let proxy = self.proxy.clone();
+            let started = match self.tabs.iter().find(|t| Some(t.id) == self.active) {
+                Some(tab) => screenshot::capture_png_async(&tab.webview, move |result| {
+                    let _ = proxy.send_event(UserEvent::AiContextShot { token, result });
+                }),
+                None => Err("sem aba ativa para captura".to_string()),
+            };
+            if started.is_ok() {
+                self.ai_context_capture = Some(AiContextCapture {
+                    token,
+                    prompt,
+                    context,
+                });
+                self.ai_error.clear();
+                self.ai_status = "Capturando a tela da aba…".to_string();
+                self.push_ai_state();
+                return;
+            }
+        }
         self.start_ai_stream(prompt, Some(context));
     }
 
-    /// Abre a thread de streaming para o provedor ativo. `context` presente =
-    /// mensagem com o contexto da página (texto, seleção e logs).
+    /// Abre o laço de tool calling para o provedor ativo. `context` presente =
+    /// mensagem com o contexto da página (texto, seleção, logs e screenshot).
     fn start_ai_stream(&mut self, prompt: String, context: Option<PageContext>) {
-        let settings = self.config.settings().ai.clone();
-        let provider_id = settings.provider.clone();
-        let model = settings.model.clone();
-        let base_url = settings
-            .base_urls
-            .get(&provider_id)
-            .cloned()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let key = match self.ai_store.key(&provider_id) {
-            Ok(Some(key)) => key,
-            Ok(None) => {
-                self.ai_status.clear();
-                self.ai_error = AI_ERR_NO_KEY.to_string();
-                self.push_ai_state();
-                return;
-            }
-            Err(err) => {
-                self.ai_status.clear();
-                self.ai_error = err;
-                self.push_ai_state();
-                return;
-            }
-        };
-        let kind = Self::ai_provider_kind(&provider_id);
-        let mut provider_config = ProviderConfig::new(kind, key.clone());
-        if !base_url.is_empty() {
-            provider_config = provider_config.with_base_url(base_url);
+        if self.ai_active_key().is_none() {
+            self.ai_status.clear();
+            self.ai_error = AI_ERR_NO_KEY.to_string();
+            self.push_ai_state();
+            return;
         }
-        let provider = match create_provider(&provider_config) {
-            Ok(provider) => provider,
-            Err(err) => {
-                self.ai_status.clear();
-                self.ai_error = redact_key(
-                    &format!("Falha ao configurar o provedor: {err}"),
-                    &key,
-                );
-                self.push_ai_state();
-                return;
-            }
-        };
-
         let mut messages: Vec<Message> = vec![Message::system(AI_SYSTEM_PROMPT)];
         let history_start = self
             .ai_messages
@@ -3030,7 +3298,6 @@ impl App {
             Some(ctx) => build_user_message(&prompt, ctx),
             None => Message::user(prompt.clone()),
         });
-        let request = ChatRequest::new(model, messages);
 
         let shown = if prompt.trim().is_empty() {
             "[contexto da aba enviado]".to_string()
@@ -3049,12 +3316,66 @@ impl App {
         self.ai_busy = true;
         self.ai_stream_text.clear();
         self.ai_error.clear();
+        self.ai_tool_prompt = None;
+        self.ai_tool_loop = Some(AiToolLoop {
+            messages: messages.clone(),
+            rounds: 0,
+            queue: VecDeque::new(),
+            awaiting_confirm: None,
+            executing: None,
+        });
         self.ai_status = "Enviando…".to_string();
         self.push_ai_state();
+        self.spawn_ai_chat(messages, generation);
+    }
 
+    /// Dispara uma requisição de chat com as ferramentas nativas disponíveis.
+    /// Reutilizado a cada rodada do laço de tool calling (mesma geração).
+    fn spawn_ai_chat(&mut self, messages: Vec<Message>, generation: u64) {
+        let settings = self.config.settings().ai.clone();
+        let provider_id = settings.provider.clone();
+        let model = settings.model.clone();
+        let base_url = settings
+            .base_urls
+            .get(&provider_id)
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let key = match self.ai_store.key(&provider_id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                self.fail_ai_chat(generation, AI_ERR_NO_KEY.to_string());
+                return;
+            }
+            Err(err) => {
+                self.fail_ai_chat(generation, err);
+                return;
+            }
+        };
+        let kind = Self::ai_provider_kind(&provider_id);
+        let mut provider_config = ProviderConfig::new(kind, key.clone());
+        if !base_url.is_empty() {
+            provider_config = provider_config.with_base_url(base_url);
+        }
+        let provider = match create_provider(&provider_config) {
+            Ok(provider) => provider,
+            Err(err) => {
+                self.fail_ai_chat(
+                    generation,
+                    redact_key(&format!("Falha ao configurar o provedor: {err}"), &key),
+                );
+                return;
+            }
+        };
+
+        let mut request = ChatRequest::new(model, messages);
+        request.tools = browser_tools();
+        let cancel = self.ai_cancel.clone();
         let proxy = self.proxy.clone();
-        let secret = key.clone();
+        let secret = key;
         std::thread::spawn(move || {
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
             let result = provider.chat_stream(request, &mut |event| {
                 if cancel.load(Ordering::Relaxed) {
                     return;
@@ -3066,14 +3387,14 @@ impl App {
                             text: delta,
                         });
                     }
+                    StreamEvent::ToolCall(call) => tool_calls.push(call),
                     StreamEvent::Done { finish_reason, .. } => {
                         let _ = proxy.send_event(UserEvent::AiDone {
                             gen: generation,
                             finish_reason,
+                            tool_calls: std::mem::take(&mut tool_calls),
                         });
                     }
-                    // v2.7 não executa ferramentas nativas; v2.8 liga o tool calling.
-                    StreamEvent::ToolCall(_) => {}
                 }
             });
             if let Err(err) = result {
@@ -3083,6 +3404,352 @@ impl App {
                 });
             }
         });
+    }
+
+    fn fail_ai_chat(&mut self, generation: u64, message: String) {
+        if generation != self.ai_gen {
+            return;
+        }
+        self.ai_busy = false;
+        self.ai_tool_loop = None;
+        self.ai_tool_prompt = None;
+        self.ai_status.clear();
+        self.ai_error = message;
+        let error = self.ai_error.clone();
+        self.push_ai_state();
+        if let Some(panel) = &self.ai_panel {
+            let _ = panel.evaluate_script(&ai_error_script(&error));
+        }
+    }
+
+    /// Avança a fila de ferramentas da rodada atual: ferramentas sem
+    /// confirmação executam; as sensíveis param e esperam o usuário.
+    fn advance_ai_tool_queue(&mut self) {
+        loop {
+            let Some(lp) = self.ai_tool_loop.as_ref() else {
+                return;
+            };
+            if lp.awaiting_confirm.is_some() || lp.executing.is_some() {
+                return;
+            }
+            let Some(call) = self.ai_tool_loop.as_mut().and_then(|lp| lp.queue.pop_front()) else {
+                self.continue_ai_after_tools();
+                return;
+            };
+            let parsed = call.parsed_arguments();
+            let args = parsed.as_ref().cloned().unwrap_or(serde_json::Value::Null);
+            if requires_confirmation(&call.name, &args) {
+                let view = ai_tool_prompt_view(&call, &args);
+                if let Some(lp) = self.ai_tool_loop.as_mut() {
+                    lp.awaiting_confirm = Some(call);
+                }
+                self.ai_tool_prompt = Some(view);
+                self.ai_status = "Aguardando confirmação do usuário.".to_string();
+                self.push_ai_state();
+                return;
+            }
+            match self.try_execute_ai_tool(&call, &parsed) {
+                Some(outcome) => {
+                    let content = outcome.unwrap_or_else(|err| format!("Erro: {err}"));
+                    if let Some(lp) = self.ai_tool_loop.as_mut() {
+                        lp.messages
+                            .push(Message::tool_result(call.id, call.name, content));
+                    }
+                }
+                None => {
+                    if let Some(lp) = self.ai_tool_loop.as_mut() {
+                        lp.executing = Some(call);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Executa uma ferramenta que o usuário acabou de confirmar.
+    fn dispatch_confirmed_ai_tool(
+        &mut self,
+        call: ToolCall,
+        parsed: Result<serde_json::Value, serde_json::Error>,
+    ) {
+        match self.try_execute_ai_tool(&call, &parsed) {
+            Some(outcome) => {
+                let content = outcome.unwrap_or_else(|err| format!("Erro: {err}"));
+                if let Some(lp) = self.ai_tool_loop.as_mut() {
+                    lp.messages
+                        .push(Message::tool_result(call.id, call.name, content));
+                }
+                self.advance_ai_tool_queue();
+            }
+            None => {
+                if let Some(lp) = self.ai_tool_loop.as_mut() {
+                    lp.executing = Some(call);
+                }
+            }
+        }
+    }
+
+    /// Executa a ferramenta. `Some(resultado)` = terminou sincronamente;
+    /// `None` = aguarda evento assíncrono (eval da página ou captura).
+    fn try_execute_ai_tool(
+        &mut self,
+        call: &ToolCall,
+        parsed: &Result<serde_json::Value, serde_json::Error>,
+    ) -> Option<Result<String, String>> {
+        let args = match parsed {
+            Ok(value) => value.clone(),
+            Err(err) => return Some(Err(format!("argumentos JSON inválidos: {err}"))),
+        };
+        match call.name.as_str() {
+            "navigate" | "open_tab" => {
+                let url = args
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if url.is_empty() {
+                    return Some(Err("URL ausente".to_string()));
+                }
+                if !is_navigation_allowed(url) {
+                    return Some(Err("URL bloqueada pela política do navegador".to_string()));
+                }
+                if call.name == "navigate" {
+                    self.request_navigation(NavTarget::Active, url.to_string());
+                } else {
+                    self.request_navigation(NavTarget::NewTab, url.to_string());
+                }
+                Some(Ok(serde_json::json!({"ok": true, "url": url}).to_string()))
+            }
+            "read_page" => {
+                if self.active.is_none() {
+                    return Some(Err("sem aba ativa".to_string()));
+                }
+                self.eval_tab("ai-tool-read", AI_READ_PAGE_JS);
+                None
+            }
+            "scroll" => {
+                let direction = args
+                    .get("direction")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if direction != "up" && direction != "down" {
+                    return Some(Err("direction deve ser 'up' ou 'down'".to_string()));
+                }
+                let amount = args
+                    .get("amount")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 10) as u32;
+                let script = ai_tool_scroll_js(direction, amount);
+                let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) else {
+                    return Some(Err("sem aba ativa".to_string()));
+                };
+                if let Err(err) = tab.webview.evaluate_script(&script) {
+                    return Some(Err(format!("falha ao rolar: {err}")));
+                }
+                Some(Ok(
+                    serde_json::json!({"ok": true, "direction": direction, "amount": amount})
+                        .to_string(),
+                ))
+            }
+            "fill" | "click" => {
+                let selector = args
+                    .get("selector")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if selector.is_empty() {
+                    return Some(Err("seletor ausente".to_string()));
+                }
+                if call.name == "fill" && args.get("value").and_then(serde_json::Value::as_str).is_none() {
+                    return Some(Err("valor ausente".to_string()));
+                }
+                if self.active.is_none() {
+                    return Some(Err("sem aba ativa".to_string()));
+                }
+                self.eval_tab("ai-tool-rect", &ai_tool_rect_js(selector));
+                None
+            }
+            "screenshot" => {
+                let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) else {
+                    return Some(Err("sem aba ativa".to_string()));
+                };
+                let proxy = self.proxy.clone();
+                let gen = self.ai_gen;
+                match screenshot::capture_png_async(&tab.webview, move |result| {
+                    let _ = proxy.send_event(UserEvent::AiToolShot { gen, result });
+                }) {
+                    Ok(()) => None,
+                    Err(err) => Some(Err(format!("captura falhou: {err}"))),
+                }
+            }
+            other => Some(Err(format!("ferramenta desconhecida: {other}"))),
+        }
+    }
+
+    /// Conclui a ferramenta assíncrona em execução e retoma a fila.
+    fn finish_ai_tool_async(&mut self, result: Result<String, String>) {
+        let Some(call) = self
+            .ai_tool_loop
+            .as_mut()
+            .and_then(|lp| lp.executing.take())
+        else {
+            return;
+        };
+        let content = result.unwrap_or_else(|err| format!("Erro: {err}"));
+        if let Some(lp) = self.ai_tool_loop.as_mut() {
+            lp.messages
+                .push(Message::tool_result(call.id, call.name, content));
+        }
+        self.advance_ai_tool_queue();
+    }
+
+    /// Fila vazia: pede ao modelo a próxima resposta com os resultados das
+    /// ferramentas (ou encerra ao atingir o limite de rodadas).
+    fn continue_ai_after_tools(&mut self) {
+        let Some(lp) = self.ai_tool_loop.as_ref() else {
+            return;
+        };
+        if lp.rounds >= MAX_AI_TOOL_ROUNDS {
+            self.ai_busy = false;
+            self.ai_tool_loop = None;
+            self.ai_tool_prompt = None;
+            let text = self.ai_stream_text.trim().to_string();
+            self.ai_stream_text.clear();
+            let content = if text.is_empty() {
+                "(limite de ferramentas atingido)".to_string()
+            } else {
+                text
+            };
+            self.ai_messages.push(StoredAiMessage::assistant(content));
+            if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
+                self.ai_error = err;
+            }
+            self.ai_status = "Limite de ferramentas atingido.".to_string();
+            self.push_ai_state();
+            if let Some(panel) = &self.ai_panel {
+                let _ = panel.evaluate_script(&ai_done_script(Some("tool_limit")));
+            }
+            return;
+        }
+        let messages = lp.messages.clone();
+        self.ai_stream_text.clear();
+        self.ai_status = "Enviando…".to_string();
+        self.push_ai_state();
+        self.spawn_ai_chat(messages, self.ai_gen);
+    }
+
+    /// Retrato da página retornado pela ferramenta `read_page`.
+    fn handle_ai_tool_read_eval(&mut self, raw: &str) {
+        let is_read = self
+            .ai_tool_loop
+            .as_ref()
+            .and_then(|lp| lp.executing.as_ref())
+            .is_some_and(|call| call.name == "read_page");
+        if !is_read {
+            return;
+        }
+        let parsed = match eval_json(raw) {
+            Ok(value) => value,
+            Err(err) => {
+                self.finish_ai_tool_async(Err(err));
+                return;
+            }
+        };
+        let url = parsed.get("url").and_then(serde_json::Value::as_str).unwrap_or("");
+        let title = parsed.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+        let text = parsed.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+        let text = clip_chars(text, MAX_AI_TOOL_RESULT_CHARS.min(MAX_CONTEXT_TEXT_CHARS));
+        let result = serde_json::json!({"ok": true, "url": url, "title": title, "text": text});
+        self.finish_ai_tool_async(Ok(result.to_string()));
+    }
+
+    /// Retângulo do seletor retornado pelo eval de `fill`/`click`: injeta a
+    /// entrada nativa via Win32 `SendInput` nas coordenadas físicas da tela.
+    fn handle_ai_tool_rect_eval(&mut self, raw: &str) {
+        let Some(call) = self
+            .ai_tool_loop
+            .as_ref()
+            .and_then(|lp| lp.executing.clone())
+        else {
+            return;
+        };
+        if call.name != "fill" && call.name != "click" {
+            return;
+        }
+        let value = match eval_json(raw) {
+            Ok(value) => value,
+            Err(err) => {
+                self.finish_ai_tool_async(Err(err));
+                return;
+            }
+        };
+        let ok = value.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        if !ok {
+            let err = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("elemento não encontrado")
+                .to_string();
+            self.finish_ai_tool_async(Err(err));
+            return;
+        }
+        let x = value.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let y = value.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let args = call.parsed_arguments().unwrap_or(serde_json::Value::Null);
+        let selector = args
+            .get("selector")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let fill_value = args
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        #[cfg(windows)]
+        let hwnd = self.window.hwnd();
+        #[cfg(not(windows))]
+        let hwnd: isize = 0;
+        win_input::focus_window(hwnd);
+        let origin = match win_input::client_origin_screen(hwnd) {
+            Ok(origin) => origin,
+            Err(err) => {
+                self.finish_ai_tool_async(Err(err));
+                return;
+            }
+        };
+        let zoom = self
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == self.active)
+            .map(|t| t.zoom)
+            .unwrap_or(DEFAULT_ZOOM);
+        let scale = self.window.scale_factor();
+        let (sx, sy) =
+            win_input::css_to_screen(origin, (0.0, CHROME_HEIGHT), (x, y), zoom, scale);
+        let outcome = (|| -> Result<String, String> {
+            win_input::click_at(sx, sy)?;
+            if call.name == "fill" {
+                std::thread::sleep(Duration::from_millis(40));
+                win_input::select_all()?;
+                win_input::type_text(&fill_value)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "fill",
+                    "selector": selector,
+                    "length": fill_value.chars().count(),
+                })
+                .to_string())
+            } else {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "click",
+                    "selector": selector,
+                })
+                .to_string())
+            }
+        })();
+        self.finish_ai_tool_async(outcome);
     }
 
     /// Ações vindas das páginas internas (`oni://...`). Só chegam quando a aba
@@ -3524,6 +4191,14 @@ impl App {
                     self.handle_ai_context_eval(&value);
                     return;
                 }
+                if tag == "ai-tool-read" {
+                    self.handle_ai_tool_read_eval(&value);
+                    return;
+                }
+                if tag == "ai-tool-rect" {
+                    self.handle_ai_tool_rect_eval(&value);
+                    return;
+                }
                 if let Some(smoke) = self.smoke.as_mut() {
                     smoke.last_eval = Some((tag, value));
                 }
@@ -3565,35 +4240,111 @@ impl App {
                     }
                 }
             }
-            UserEvent::AiDone { gen, finish_reason } => {
-                if gen == self.ai_gen && self.ai_busy {
-                    self.ai_busy = false;
-                    let text = self.ai_stream_text.trim().to_string();
+            UserEvent::AiDone {
+                gen,
+                finish_reason,
+                tool_calls,
+            } => {
+                if gen != self.ai_gen || !self.ai_busy {
+                    return;
+                }
+                if !tool_calls.is_empty() {
+                    let round_text = self.ai_stream_text.trim().to_string();
                     self.ai_stream_text.clear();
-                    let content = if text.is_empty() {
-                        "(sem resposta)".to_string()
-                    } else {
-                        text
+                    let Some(lp) = self.ai_tool_loop.as_mut() else {
+                        self.fail_ai_chat(gen, "estado do laço de ferramentas perdido.".to_string());
+                        return;
                     };
-                    self.ai_messages.push(StoredAiMessage::assistant(content));
-                    if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
-                        self.ai_error = err;
-                    }
-                    self.ai_status = match finish_reason.as_deref() {
-                        Some(reason) if !reason.trim().is_empty() => {
-                            format!("Resposta concluída ({}).", reason.trim())
-                        }
-                        _ => "Resposta concluída.".to_string(),
-                    };
+                    lp.rounds = lp.rounds.saturating_add(1);
+                    lp.messages.push(Message::assistant_with_tool_calls(
+                        round_text,
+                        tool_calls.clone(),
+                    ));
+                    lp.queue.extend(tool_calls);
+                    self.ai_status = "Executando ferramenta…".to_string();
                     self.push_ai_state();
-                    if let Some(panel) = &self.ai_panel {
-                        let _ = panel.evaluate_script(&ai_done_script(finish_reason.as_deref()));
+                    self.advance_ai_tool_queue();
+                    return;
+                }
+                self.ai_busy = false;
+                self.ai_tool_loop = None;
+                self.ai_tool_prompt = None;
+                let text = self.ai_stream_text.trim().to_string();
+                self.ai_stream_text.clear();
+                let content = if text.is_empty() {
+                    "(sem resposta)".to_string()
+                } else {
+                    text
+                };
+                self.ai_messages.push(StoredAiMessage::assistant(content));
+                if let Err(err) = self.ai_store.save_history(&self.ai_messages) {
+                    self.ai_error = err;
+                }
+                self.ai_status = match finish_reason.as_deref() {
+                    Some(reason) if !reason.trim().is_empty() => {
+                        format!("Resposta concluída ({}).", reason.trim())
                     }
+                    _ => "Resposta concluída.".to_string(),
+                };
+                self.push_ai_state();
+                if let Some(panel) = &self.ai_panel {
+                    let _ = panel.evaluate_script(&ai_done_script(finish_reason.as_deref()));
+                }
+            }
+            UserEvent::AiContextShot { token, result } => {
+                if self
+                    .ai_context_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.token != token)
+                {
+                    return;
+                }
+                let Some(capture) = self.ai_context_capture.take() else {
+                    return;
+                };
+                let mut context = capture.context;
+                if let Ok(png) = result {
+                    if screenshot::is_png(&png) {
+                        context.screenshot_base64 = Some(screenshot::encode_png_base64(&png));
+                    }
+                }
+                self.start_ai_stream(capture.prompt, Some(context));
+            }
+            UserEvent::AiToolShot { gen, result } => {
+                if gen != self.ai_gen || !self.ai_busy {
+                    return;
+                }
+                match result {
+                    Ok(png) if screenshot::is_png(&png) => {
+                        let b64 = screenshot::encode_png_base64(&png);
+                        let bytes = png.len();
+                        let truncated = b64.chars().count() > MAX_AI_TOOL_RESULT_CHARS;
+                        let payload = serde_json::json!({
+                            "ok": true,
+                            "format": "png",
+                            "bytes": bytes,
+                            "base64": clip_chars(&b64, MAX_AI_TOOL_RESULT_CHARS),
+                            "truncated": truncated,
+                        });
+                        self.finish_ai_tool_async(Ok(payload.to_string()));
+                    }
+                    Ok(_) => self.finish_ai_tool_async(Err("captura da viewport não é PNG".into())),
+                    Err(err) => self.finish_ai_tool_async(Err(format!("captura falhou: {err}"))),
+                }
+            }
+            UserEvent::VideoCandidate { tab_id, url, kind } => {
+                if self.tabs.iter().any(|t| t.id == tab_id) {
+                    self.push_tab_log(
+                        tab_id,
+                        LogEntry::network(LogLevel::Info, format!("Vídeo ({kind}): {url}")),
+                    );
                 }
             }
             UserEvent::AiError { gen, message } => {
                 if gen == self.ai_gen && self.ai_busy {
                     self.ai_busy = false;
+                    self.ai_tool_loop = None;
+                    self.ai_tool_prompt = None;
                     let partial = self.ai_stream_text.trim().to_string();
                     self.ai_stream_text.clear();
                     if !partial.is_empty() {
@@ -5238,6 +5989,18 @@ impl App {
                             1,
                         );
                     }
+                    if !body.contains("image_url") || !body.contains("data:image/png;base64,") {
+                        self.fail_smoke(
+                            &format!("pedido de contexto multimodal sem screenshot PNG: {body}"),
+                            1,
+                        );
+                    }
+                    if !body.contains("\"tools\"") || !body.contains("\"read_page\"") {
+                        self.fail_smoke(
+                            &format!("pedido à IA sem as ferramentas nativas: {body}"),
+                            1,
+                        );
+                    }
                     self.set_smoke_phase(74);
                     self.post_from_ai(r#"{"type":"ai","action":"clearHistory"}"#);
                 } else if since >= Duration::from_secs(15) {
@@ -5366,14 +6129,169 @@ impl App {
                             1,
                         );
                     }
-                    let title = self.active_tab_summary().1;
+                    // v2.8: reabre o painel, restaura a chave e exercita o laço
+                    // de tool calling contra o mock (read_page sem confirmação,
+                    // click com RejectTool, navigate ftp com ConfirmTool e
+                    // bloqueio de política) sem sair da máquina.
+                    self.set_smoke_phase(81);
+                    self.post_from_chrome(r#"{"type":"aiTogglePanel"}"#);
+                    self.post_from_ai(
+                        r#"{"type":"ai","action":"saveKey","key":"sk-smoke-secret-123456"}"#,
+                    );
+                } else if since >= Duration::from_secs(10) {
+                    self.fail_smoke("chrome não confirmou painel de IA fechado", 1);
+                }
+            }
+            81 => {
+                let has_key = self.ai_active_key().is_some();
+                if self.ai_open && self.ai_ready && has_key && since >= Duration::from_millis(400) {
+                    self.set_smoke_phase(82);
+                    self.post_from_ai(r#"{"type":"ai","action":"send","prompt":"tool-test"}"#);
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "painel/chave não voltaram para o teste de ferramentas: open={} ready={} key={has_key}",
+                            self.ai_open, self.ai_ready
+                        ),
+                        1,
+                    );
+                }
+            }
+            82 => {
+                if self.ai_busy
+                    && self
+                        .ai_tool_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.name == "click")
+                {
+                    self.set_smoke_phase(83);
+                    self.eval_ai("ai-tool-prompt", "JSON.stringify(window.__oniAi.getState())");
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "tool calling não pediu confirmação de click: busy={} prompt={:?} error={:?}",
+                            self.ai_busy, self.ai_tool_prompt, self.ai_error
+                        ),
+                        1,
+                    );
+                }
+            }
+            83 => {
+                if let Some(result) = self.smoke_take_eval("ai-tool-prompt") {
+                    let value = match result {
+                        Ok(value) => value,
+                        Err(reason) => self.fail_smoke(&reason, 1),
+                    };
+                    let prompt = value.get("toolPrompt").cloned().unwrap_or(serde_json::Value::Null);
+                    let name = prompt.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let summary = prompt.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                    if name != "click" || !summary.contains("#https-only") {
+                        self.fail_smoke(
+                            &format!("toolPrompt inesperado no painel: {prompt}"),
+                            1,
+                        );
+                    }
+                    let body = self
+                        .ai_mock
+                        .as_ref()
+                        .and_then(|mock| mock.last_request())
+                        .unwrap_or_default();
+                    if !body.contains("\"role\":\"tool\"")
+                        || !body.contains("call_read")
+                        || !body.contains("read_page")
+                        || !body.contains("\"tools\"")
+                    {
+                        self.fail_smoke(
+                            &format!("segunda requisição sem resultado da ferramenta: {body}"),
+                            1,
+                        );
+                    }
+                    let tool_types = body.matches("\"type\":\"function\"").count();
+                    if tool_types < 7 {
+                        self.fail_smoke(
+                            &format!("requisição não enviou as 7 ferramentas (achei {tool_types}): {body}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(84);
+                    self.post_from_ai(r#"{"type":"ai","action":"rejectTool"}"#);
+                }
+            }
+            84 => {
+                if self.ai_busy
+                    && self
+                        .ai_tool_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.name == "navigate")
+                {
+                    let body = self
+                        .ai_mock
+                        .as_ref()
+                        .and_then(|mock| mock.last_request())
+                        .unwrap_or_default();
+                    if !body.contains("call_confirm") || !body.contains("rejeitada") {
+                        self.fail_smoke(
+                            &format!("rejeição de ferramenta não chegou ao modelo: {body}"),
+                            1,
+                        );
+                    }
+                    self.set_smoke_phase(85);
+                    self.post_from_ai(r#"{"type":"ai","action":"confirmTool"}"#);
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "rejeição não avançou para a confirmação de navigate: busy={} prompt={:?} error={:?}",
+                            self.ai_busy, self.ai_tool_prompt, self.ai_error
+                        ),
+                        1,
+                    );
+                }
+            }
+            85 => {
+                let last = self
+                    .ai_messages
+                    .last()
+                    .filter(|m| m.role == "assistant")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                if !self.ai_busy && last.contains("Ferramentas ok") {
+                    let body = self
+                        .ai_mock
+                        .as_ref()
+                        .and_then(|mock| mock.last_request())
+                        .unwrap_or_default();
+                    if !body.contains("call_confirm2") || !body.contains("bloqueada pela pol") {
+                        self.fail_smoke(
+                            &format!("confirmação de navigate não devolveu bloqueio ao modelo: {body}"),
+                            1,
+                        );
+                    }
+                    if self.ai_tool_prompt.is_some() {
+                        self.fail_smoke("toolPrompt não foi limpo ao final", 1);
+                    }
+                    let (tab_url, tab_title, _) = self.active_tab_summary();
+                    if tab_url != "oni://configuracoes" {
+                        self.fail_smoke(
+                            &format!("navigate não autorizado mudou a aba ativa: {tab_url:?}"),
+                            1,
+                        );
+                    }
+                    let title = tab_title;
                     println!(
-                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer + ai/panel/provider/vault/dpapi/streaming/context (port={}, tabs={}, title={title:?}, status={:?})",
+                        "[smoke] PASS chrome-ipc + page-load + newTab/closeTab + policy-block + tor-prompt/cancel + tor-progress/cancel + internal-start/version/tor/history + zoom + history-filter + error-page/find + downloads + permissions + adblock-connect/allowlist/toggle/reset + settings/https-only/referrer + ai/panel/provider/vault/dpapi/streaming/context/screenshot/tools/confirm (port={}, tabs={}, title={title:?}, status={:?})",
                         self.proxy_port,
                         self.tabs.len(),
                         self.status
                     );
                     std::process::exit(0);
+                } else if since >= Duration::from_secs(15) {
+                    self.fail_smoke(
+                        &format!(
+                            "tool calling não concluiu: busy={} last={last:?} prompt={:?} error={:?}",
+                            self.ai_busy, self.ai_tool_prompt, self.ai_error
+                        ),
+                        1,
+                    );
                 }
             }
             _ => {}
@@ -5803,5 +6721,51 @@ mod tests {
         assert_eq!(data.downloads.len(), 1);
         assert!(!data.adblock_enabled);
         assert_eq!(data.adblock_allowlist, vec!["example.com".to_string()]);
+    }
+
+    #[test]
+    fn ai_tool_prompt_describes_sensitive_fill_click_and_navigate() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "fill".into(),
+            arguments: "{}".into(),
+        };
+        let view = ai_tool_prompt_view(
+            &call,
+            &serde_json::json!({"selector": "#password", "value": "segredo"}),
+        );
+        assert_eq!(view.name, "fill");
+        assert!(view.summary.contains("#password"));
+        assert!(view.summary.contains("campo sensível"));
+        assert!(view.summary.contains("7 caractere(s)"));
+        assert!(view.detail.contains("\"selector\":\"#password\""));
+
+        let call = ToolCall {
+            id: "c2".into(),
+            name: "navigate".into(),
+            arguments: "{}".into(),
+        };
+        let view = ai_tool_prompt_view(&call, &serde_json::json!({"url": "https://abcdef.onion/"}));
+        assert!(view.summary.contains("abcdef.onion"));
+
+        let call = ToolCall {
+            id: "c3".into(),
+            name: "click".into(),
+            arguments: "{}".into(),
+        };
+        let view = ai_tool_prompt_view(&call, &serde_json::json!({"selector": "#go"}));
+        assert!(view.summary.contains("#go"));
+        assert!(!view.summary.contains("sensível"));
+    }
+
+    #[test]
+    fn ai_tool_scripts_escape_selector_and_clip_text() {
+        let script = ai_tool_rect_js("#a\"b</script>");
+        assert!(script.contains("document.querySelector"));
+        assert!(script.contains("\\\"b"));
+        let scroll = ai_tool_scroll_js("up", 3);
+        assert!(scroll.contains("window.scrollBy(0, -1 * 3"));
+        assert_eq!(clip_chars("abc", 5), "abc");
+        assert_eq!(clip_chars("abcdef", 3), "abc…");
     }
 }
